@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Add01Icon, ArrowRight01Icon, Cancel01Icon, RefreshIcon, Search01Icon, SparklesIcon, Tick02Icon } from "@hugeicons/core-free-icons";
-import { api, SOURCE_LABEL, spotifyLink, waitForJob, type Crate, type Job, type Link, type Rec, type Track } from "./api";
+import { Add01Icon, ArrowRight01Icon, Cancel01Icon, Download01Icon, RefreshIcon, Search01Icon, SparklesIcon, StopIcon, Tick02Icon } from "@hugeicons/core-free-icons";
+import { api, isDownloading, SOURCE_LABEL, spotifyLink, waitForJob, type Crate, type Job, type Link, type Rec, type Track } from "./api";
 import { SourcePicker, type Picked } from "./SourcePicker";
 import { TrackRow } from "./TrackList";
 import { CRATE_CHANGED } from "./Sidebar";
@@ -186,6 +186,31 @@ function Explore({
   );
 }
 
+/** Download a track, look for a better copy of a low-quality one, or stop a running download. */
+function DownloadButton({ t, onChanged }: { t: Track; onChanged: () => Promise<void> }) {
+  const running = isDownloading(t);
+  const better = t.owned && t.quality === "low";
+  const call = async () => {
+    try {
+      await api(`/tracks/${t.id}/download`, { method: running ? "DELETE" : "POST" });
+      await onChanged();
+    } catch (e) {
+      toast.error(String(e));
+    }
+  };
+  return (
+    <TipButton
+      tip={running ? "Stop the download" : better ? "Look for a 320 kbps or lossless copy" : "Download"}
+      variant="ghost"
+      size="icon"
+      className={cn(!running && t.owned && !better && "invisible")}
+      onClick={call}
+    >
+      <Icon icon={running ? StopIcon : Download01Icon} />
+    </TipButton>
+  );
+}
+
 function AddFromLibrary({ crateId, onAdded }: { crateId: number; onAdded: () => void }) {
   const [q, setQ] = useState("");
   const [hits, setHits] = useState<Track[]>([]);
@@ -264,6 +289,29 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
     window.addEventListener(CRATE_CHANGED, onChange);
     return () => window.removeEventListener(CRATE_CHANGED, onChange);
   }, [crateId, loadCrate]);
+
+  // Follow downloads until the last one ends.
+  const downloading = tracks.filter(isDownloading).length;
+  useEffect(() => {
+    if (!downloading) return;
+    const t = setInterval(() => void loadCrate().catch(() => {}), 1500);
+    return () => {
+      clearInterval(t);
+      onChanged(); // a download ended or was added; the sidebar counts files
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [downloading, loadCrate]);
+
+  const downloadMissing = async () => {
+    setError(null);
+    try {
+      await api(`/crates/${crateId}/download`, { method: downloading ? "DELETE" : "POST" });
+      if (!downloading) setTab("crate");
+      await loadCrate();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
 
   const track = async (j: Job) => {
     setError(null);
@@ -369,6 +417,7 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
   if (!crate) return <main className="min-h-0" />;
   const busy = job?.status === "running";
   const list = tab === "outside" ? outside : library;
+  const missing = tracks.filter((t) => !t.owned).length;
   const inCrate = new Set(tracks.map((t) => t.id));
 
   return (
@@ -427,6 +476,13 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
               </Button>
             </Tip>
           )}
+          {(missing > 0 || downloading > 0) && (
+            <Tip tip={downloading ? "Stop the downloads of this crate" : "Fetch the tracks that have no file, from Soulseek first, then YouTube"}>
+              <Button variant="outline" size="lg" onClick={downloadMissing}>
+                <Icon icon={downloading ? StopIcon : Download01Icon} /> {downloading ? `Stop ${downloading} downloads` : `Download ${missing} missing`}
+              </Button>
+            </Tip>
+          )}
           <Button size="lg" onClick={() => start(`/crates/${crateId}/recommend`)} disabled={busy || tracks.length === 0}>
             <Icon icon={SparklesIcon} /> Find tracks that fit
           </Button>
@@ -467,6 +523,7 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
                       t={t}
                       actions={
                         <>
+                          <DownloadButton t={t} onChanged={loadCrate} />
                           <TipButton tip="Explore from here" variant="ghost" size="icon" onClick={() => setTrail([t])}>
                             <Icon icon={ArrowRight01Icon} />
                           </TipButton>

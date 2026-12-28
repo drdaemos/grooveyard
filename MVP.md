@@ -20,17 +20,17 @@ that fit it, and the owner previews, explores and keeps them.
   tempo).
 - Preview any recommendation and explore from it. Owned full tracks show on-demand, cached internal
   phrasing sections on the player waveform.
+- Download crate tracks that have no file, from Soulseek first, then YouTube, on request.
 - Keep or reject. Rejects are remembered. Kept outside tracks go to the linked Spotify playlist,
   and kept library tracks go into the crate.
 - Desktop app.
 
 ## Next, in order
 
-1. Streaming to disk.
-2. Two-way DJ-app sync: writing crates back to Serato and rekordbox.
-3. Suggest crates for a library track.
-4. More sources: tracklists, Reddit.
-5. Cross-streaming sync.
+1. Two-way DJ-app sync: writing crates back to Serato and rekordbox.
+2. Suggest crates for a library track.
+3. More sources: tracklists, Reddit.
+4. Cross-streaming sync.
 
 ## Done when
 
@@ -61,5 +61,7 @@ that fit it, and the owner previews, explores and keeps them.
   optional Essentia ONNX heads), deeprhythm, S-KEY, and fast CPU DSP phrasing cached on demand.
 - Discovery uses PAM k-medoids seeds that move through the crate run by run, per-source candidate quotas, YouTube audio excerpt /
   cosine.club fallbacks for unpreviewed tracks, and lazy Spotify URI resolution on keep/push.
+- Downloads run inside the engine: `aioslsk` for Soulseek (GPL-3.0, which matters if the app is ever
+  distributed) and yt-dlp for YouTube.
 - Each source sits behind one interface and can fail without breaking the others.
 - Cache everything fetched. Sources are slow, rate-limited and sometimes down.

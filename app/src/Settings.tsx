@@ -9,7 +9,7 @@ import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 
-const SECRETS: { name: string; label: string; hint: string }[] = [
+const SECRETS: { name: string; label: string; hint: string; plain?: boolean }[] = [
   {
     name: "SPOTIFY_COOKIE",
     label: "Spotify session (sp_dc cookie)",
@@ -17,6 +17,13 @@ const SECRETS: { name: string; label: string; hint: string }[] = [
   },
   { name: "COSINE_CLUB_API_KEY", label: "cosine.club API key", hint: "Sound-based neighbours for electronic music." },
   { name: "LASTFM_API_KEY", label: "Last.fm API key", hint: "What people listen to alongside a track." },
+  {
+    name: "SOULSEEK_USERNAME",
+    label: "Soulseek username",
+    hint: "Separate from SoulseekQt. Use a new name here: one account works in one program at a time. A new name and password create the account.",
+    plain: true,
+  },
+  { name: "SOULSEEK_PASSWORD", label: "Soulseek password", hint: "Soulseek sends passwords unencrypted, so use one you use nowhere else." },
 ];
 
 export function Settings({ status, onClose, onChanged }: { status: Status; onClose: () => void; onChanged: () => void }) {
@@ -25,19 +32,31 @@ export function Settings({ status, onClose, onChanged }: { status: Status; onClo
   const [useRb, setUseRb] = useState(status.settings.use_rekordbox);
   const [login, setLogin] = useState<string | null>(null);
   const [logout, setLogout] = useState(false);
+  const [folder, setFolder] = useState(status.settings.download_folder);
+  const [openPort, setOpenPort] = useState(status.settings.soulseek_open_port);
+  const [soulseek, setSoulseek] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const store = async () => {
+    for (const [name, value] of Object.entries(values)) {
+      if (value.trim() || (name === "SPOTIFY_COOKIE" && logout)) await api(`/secrets/${name}`, { method: "PUT", json: { value } });
+    }
+    await api("/settings", {
+      method: "PUT",
+      json: {
+        music_folders: folders.split("\n").map((f) => f.trim()).filter(Boolean),
+        use_rekordbox: useRb,
+        download_folder: folder.trim(),
+        soulseek_open_port: openPort,
+      },
+    });
+    onChanged();
+  };
 
   const save = async () => {
     setError(null);
     try {
-      for (const [name, value] of Object.entries(values)) {
-        if (value.trim() || (name === "SPOTIFY_COOKIE" && logout)) await api(`/secrets/${name}`, { method: "PUT", json: { value } });
-      }
-      await api("/settings", {
-        method: "PUT",
-        json: { music_folders: folders.split("\n").map((f) => f.trim()).filter(Boolean), use_rekordbox: useRb },
-      });
-      onChanged();
+      await store();
       onClose();
     } catch (e) {
       setError(String(e));
@@ -48,6 +67,17 @@ export function Settings({ status, onClose, onChanged }: { status: Status; onClo
     setLogin("checking…");
     const r = await api<{ ok: boolean; name?: string; error?: string }>("/spotify/me");
     setLogin(r.ok ? `Logged in${r.name ? ` as ${r.name}` : ""}` : `Not logged in: ${r.error}`);
+  };
+
+  const checkSoulseek = async () => {
+    setSoulseek("saving and signing in…");
+    try {
+      await store();
+      const r = await api<{ ok: boolean; name?: string; error?: string }>("/soulseek/me");
+      setSoulseek(r.ok ? `Signed in as ${r.name}` : r.error ?? "failed");
+    } catch (e) {
+      setSoulseek(String(e));
+    }
   };
 
   return (
@@ -105,7 +135,8 @@ export function Settings({ status, onClose, onChanged }: { status: Status; onClo
               </FieldLabel>
               <Input
                 id={s.name}
-                type="password"
+                type={s.plain ? "text" : "password"}
+                autoComplete="off"
                 placeholder={status.secrets[s.name] ? "leave empty to keep" : ""}
                 value={values[s.name] ?? ""}
                 onChange={(e) => setValues({ ...values, [s.name]: e.target.value })}
@@ -113,6 +144,21 @@ export function Settings({ status, onClose, onChanged }: { status: Status; onClo
               <FieldDescription>{s.hint}</FieldDescription>
             </Field>
           ))}
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" onClick={checkSoulseek}>
+              Save and test Soulseek login
+            </Button>
+            <span className="selectable text-xs text-muted-foreground">{soulseek ?? "Grooveyard shares none of your files. Some users only send files to people who share."}</span>
+          </div>
+          <Field orientation="horizontal">
+            <Checkbox id="open-port" checked={openPort} onCheckedChange={(v) => setOpenPort(!!v)} />
+            <FieldLabel htmlFor="open-port">Open a router port for Soulseek (UPnP), so more users can connect</FieldLabel>
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="download-folder">Download folder</FieldLabel>
+            <Input id="download-folder" placeholder={status.download_folder} value={folder} onChange={(e) => setFolder(e.target.value)} />
+            <FieldDescription>Files are named “Artist - Title”. YouTube files are about 130 kbps.</FieldDescription>
+          </Field>
           <Field>
             <FieldLabel htmlFor="folders">Music folders (one per line)</FieldLabel>
             <Textarea id="folders" rows={4} value={folders} onChange={(e) => setFolders(e.target.value)} />

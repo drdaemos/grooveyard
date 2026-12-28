@@ -1,6 +1,6 @@
 import type { DragEvent, ReactNode } from "react";
 import { PauseIcon, PlayIcon } from "@hugeicons/core-free-icons";
-import type { Rec, Track } from "./api";
+import { isDownloading, type Rec, type Track } from "./api";
 import { usePlayer } from "./Player";
 import { Icon, Tip } from "@/components/common";
 import { Badge } from "@/components/ui/badge";
@@ -49,6 +49,35 @@ export function Cover({ src, className }: { src: string | null; className?: stri
   );
 }
 
+/** What happens to a track's file: a running download, a failed one, or a file below 320 kbps. */
+function FileState({ t }: { t: Track }) {
+  const d = t.download;
+  if (d && isDownloading(t))
+    return (
+      <Badge variant="outline" className="tabular-nums">
+        {d.message ?? d.status}
+        {d.progress > 0 && ` ${Math.round(d.progress * 100)}%`}
+      </Badge>
+    );
+  if (d?.status === "failed")
+    return (
+      <Tip tip={d.error}>
+        <Badge variant="outline" className="border-destructive/40 text-destructive">
+          {t.owned ? "no better copy" : "not downloaded"}
+        </Badge>
+      </Tip>
+    );
+  if (t.owned && t.quality === "low")
+    return (
+      <Tip tip={`Below 320 kbps${d?.source ? `, from ${d.source}` : ""}`}>
+        <Badge variant="outline" className="border-warning/40 text-warning tabular-nums">
+          {t.bitrate} kbps
+        </Badge>
+      </Tip>
+    );
+  return null;
+}
+
 /** `added` marks a suggestion that is in the crate now; it stays draggable to other crates. */
 export function TrackRow({ t, actions, compact, added }: { t: Track | Rec; actions?: ReactNode; compact?: boolean; added?: boolean }) {
   const { current, playing, toggle } = usePlayer();
@@ -94,6 +123,7 @@ export function TrackRow({ t, actions, compact, added }: { t: Track | Rec; actio
               {[t.bpm ? Math.round(t.bpm) : null, t.key].filter(Boolean).join(" · ")}
             </Badge>
           ) : null}
+          <FileState t={t} />
           {t.owned ? (
             <Badge variant="outline" className="border-success/40 text-success">
               in library

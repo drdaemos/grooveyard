@@ -132,6 +132,12 @@ CREATE TABLE IF NOT EXISTS crate_seeds (   -- crate tracks the sources were aske
     PRIMARY KEY (crate_id, track_id)
 );
 
+CREATE TABLE IF NOT EXISTS downloads (     -- how the last download of a track ended
+    track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+    status TEXT NOT NULL,              -- done | failed
+    source TEXT, error TEXT, updated_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS cache (
     key TEXT PRIMARY KEY, value TEXT NOT NULL, fetched_at REAL NOT NULL
 );

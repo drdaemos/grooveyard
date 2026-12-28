@@ -207,7 +207,7 @@ def _tags(path: Path) -> dict:
         "bpm": _number(get("bpm")),
         "key": to_camelot(get("initialkey") or (get("key") if not isinstance(tags, ID3) else "")),
         "duration_ms": int(info.length * 1000) if info and getattr(info, "length", None) else None,
-        "bitrate": int(info.bitrate / 1000) if info and getattr(info, "bitrate", None) else None,
+        "bitrate": round(info.bitrate / 1000) if info and getattr(info, "bitrate", None) else None,
     }
 
 
@@ -351,6 +351,15 @@ def _stamp(path: str, p: Path, conn) -> None:
     conn.execute("UPDATE track_files SET tags_mtime=? WHERE file_path=?", (_mtime(p), path))
 
 
+def _with_downloads(folders: list[str]) -> list[str]:
+    """The music folders plus the download folder, when that one lies elsewhere."""
+    from . import downloads
+
+    own = str(downloads.folder())
+    inside = any(_norm(os.path.join(own, "")).startswith(_norm(os.path.join(f, ""))) for f in folders)
+    return folders if inside or not os.path.isdir(own) else [*folders, own]
+
+
 def import_library(progress: Progress = lambda f, m: None) -> dict:
     settings = config.Settings.load()
     result: dict = {}
@@ -364,8 +373,9 @@ def import_library(progress: Progress = lambda f, m: None) -> dict:
         settings.music_folders = default_folders()
         settings.save()
     # Scan first, so a file moved into a new music folder keeps its track before pruning.
-    result.update(scan_folders(settings.music_folders, lambda f, m: progress(0.7 + f * 0.3, m)))
-    result["pruned"] = prune_outside(settings.music_folders)
+    folders = _with_downloads(settings.music_folders)
+    result.update(scan_folders(folders, lambda f, m: progress(0.7 + f * 0.3, m)))
+    result["pruned"] = prune_outside(folders)
     result["folders"] = settings.music_folders
     result["owned"] = db.one("SELECT COUNT(*) n FROM tracks WHERE file_path IS NOT NULL")["n"]
     return result
