@@ -2,6 +2,7 @@
 import ntpath
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
@@ -267,7 +268,7 @@ def test_backup_is_daily_rotates_and_skips_an_emptied_database(data_dir):
     cid = crates.create("Peak")
     first = db.backup()
     assert first.parent == folder
-    with sqlite3.connect(first) as copy:
+    with closing(sqlite3.connect(first)) as copy:
         assert copy.execute("SELECT name FROM crates").fetchall() == [("Peak",)]
     assert db.backup() is None  # one a day
 
