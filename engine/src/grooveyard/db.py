@@ -143,6 +143,10 @@ TRACK_FIELDS = (
     "cosine_id", "deezer_id", "preview_url", "image_url",
 )
 
+# Raise when embeddings are computed differently, so stored ones are never compared with new ones.
+# 1: the model input is a power mel spectrogram
+EMBEDDING_VERSION = 1
+
 _local = threading.local()
 _init_lock = threading.Lock()
 _initialized: set[str] = set()
@@ -246,11 +250,21 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
             _elect_primary_file(row["id"], conn)
 
 
+def _drop_outdated_embeddings(conn: sqlite3.Connection) -> None:
+    """Forget embeddings made by an older version; the tracks count as not analysed. Tempo and key
+    estimates don't depend on the embedding and stay."""
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= EMBEDDING_VERSION:
+        return
+    conn.execute("UPDATE analysis SET embedding=NULL, emb_source=NULL, descriptors=NULL WHERE embedding IS NOT NULL")
+    conn.execute(f"PRAGMA user_version={EMBEDDING_VERSION}")
+
+
 def _init_database(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
     with tx(conn):
         _migrate_schema(conn)
+        _drop_outdated_embeddings(conn)
         # crates.spotify_uri predates crate_links
         conn.execute(
             "INSERT OR IGNORE INTO crate_links (crate_id, kind, ref, name)"

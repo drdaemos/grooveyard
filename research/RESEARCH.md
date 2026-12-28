@@ -47,12 +47,16 @@ codebase.
 | 4 of 60 files failed to load through S-KEY's torchaudio loader while librosa loaded them; decode with one loader and pass arrays | tested |
 | Model weights are CC BY-NC-SA 4.0: personal use only | read |
 
-Preprocessing used for the model (an approximation of Essentia's, good enough for the results
-above): mono 16 kHz; mel spectrogram with `n_fft=512, hop=256, n_mels=96, fmin=0, fmax=8000,
-power=1, center=False`; `log10(1 + 10000·mel)`; split into non-overlapping patches of 128
+Preprocessing for the model, matching Essentia's (embedding cosine 1.00 on 10 previews): mono
+16 kHz; mel spectrogram with `n_fft=512, hop=256, n_mels=96, fmin=0, fmax=8000, power=2,
+center=False`; `log10(1 + 10000·mel)`; split into non-overlapping patches of 128
 frames; input tensor `melspectrogram` of shape `[n, 128, 96]`; take output `embeddings`
 (1280-d), mean over patches, L2-normalise. For local files the eval used 60 s from the middle
 of the track.
+
+Sound results from our own embeddings in this document were measured with `power=1`, wrong input
+for the model (cosine 0.44 to Essentia's), and need a new run. On 60 previews in 10 styles, the closest track
+shares the style for 73% with `power=1` and 92% with `power=2`.
 
 ### Discovery sources
 
