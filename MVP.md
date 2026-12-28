@@ -12,7 +12,7 @@ that fit it, and the owner previews, explores and keeps them.
   are read-only until DJ-app sync.
 - Read the library from rekordbox and the music folders, and match crate tracks to local files.
 - Recommend for a crate from outside the library (Spotify radio, YouTube Music radio,
-  cosine.club, Last.fm) and from inside it. Merge duplicates. Owned tracks the sources name are
+  cosine.club, Last.fm, ListenBrainz) and from inside it. Merge duplicates. Owned tracks the sources name are
   library suggestions; sound fills in the rest.
 - Rank by fit: crate-level fit uses sound, acoustic/mood descriptors, contrastive keep/reject and
   sibling-crate feedback, crate tempo distribution, and source agreement (no crate-level key
