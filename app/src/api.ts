@@ -174,6 +174,11 @@ export async function spotifyLogin(): Promise<void> {
   await api(`/secrets/SPOTIFY_COOKIE`, { method: "PUT", json: { value: cookie } });
 }
 
+export async function youtubeLogin(): Promise<void> {
+  const cookies = await invoke<string>("youtube_login");
+  await api(`/secrets/YOUTUBE_COOKIES`, { method: "PUT", json: { value: cookies } });
+}
+
 export function spotifyLink(uri: string | null): string | null {
   if (!uri) return null;
   const [, kind, id] = uri.split(":");

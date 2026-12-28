@@ -1,6 +1,6 @@
 """Streaming to disk: fetch the crate tracks that have no file yet.
 
-Soulseek is asked first, YouTube second. A fetched file must be the same track and version as the
+Soulseek is asked first, YouTube second, and only for its 256 kbps Premium audio. A fetched file must be the same track and version as the
 crate entry; it is then tagged, filed in the download folder and attached to the track.
 """
 from __future__ import annotations
@@ -9,18 +9,16 @@ import logging
 import os
 import re
 import shutil
-import subprocess
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import config, db, library, soulseek
-from .discovery import _ytdlp_command_prefix
+from . import config, db, library, soulseek, youtube
 from .music import artists_of, base_title, fold, parse_version, same_song
 from .soulseek import Cancelled, Progress, RemoteFile, SoulseekError, TransferFailed
+from .youtube import YouTubeError
 
 log = logging.getLogger(__name__)
 WORKERS = 3
@@ -28,7 +26,7 @@ DURATION_SLACK_S = 3
 LOSSLESS = {".flac", ".wav", ".aiff", ".aif"}
 SOULSEEK_EXT = LOSSLESS | {".mp3", ".m4a"}  # what both rekordbox and Serato play
 STANDARD_KBPS = 320
-MIN_KBPS = 192  # below this YouTube is as good, and more likely the right version
+MIN_KBPS = 192
 MAX_BYTES = 500_000_000
 MAX_TRIES = 6
 ACTIVE = ("queued", "running")
@@ -199,64 +197,11 @@ def _video_matches(track: dict, title: str, artist: str, seconds: int | None) ->
     return matches(track, artist, title, seconds) or matches_path(track, f"{artist}\\{title.replace('/', ' ')}.x", seconds)
 
 
-_PERCENT = re.compile(r"^gy:\s*([\d.]+)%")
-
-
-def _youtube_audio(video_id: str, progress: Progress, cancel: threading.Event) -> Path:
-    """The best AAC stream as .m4a, which DJ apps play; they don't open YouTube's Opus files."""
-    prefix = _ytdlp_command_prefix()
-    if prefix is None:
-        raise DownloadError("yt-dlp is not installed; run `uv sync` in engine")
-    if not shutil.which("ffmpeg"):
-        raise DownloadError("ffmpeg is not installed; run `winget install ffmpeg` and restart the app")
-    if not re.fullmatch(r"[\w-]{11}", video_id):
-        raise DownloadError("not a YouTube video")
-    out = Path(tempfile.mkdtemp(prefix="yt_", dir=config.cache_dir("downloads")))
-    cmd = [
-        *prefix, "--ignore-config", "--no-playlist", "--no-warnings", "--newline", "--no-cache-dir",
-        "-f", "bestaudio[ext=m4a]/bestaudio", "-x", "--audio-format", "m4a", "--audio-quality", "160K",
-        "--progress", "--progress-template", "download:gy:%(progress._percent_str)s",
-        "-o", str(out / "audio.%(ext)s"), "--", f"https://www.youtube.com/watch?v={video_id}",
-    ]
-    try:
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                              text=True, encoding="utf-8", errors="replace") as proc:
-            timer = threading.Timer(600, proc.kill)
-            watcher = threading.Thread(target=_kill_on_cancel, args=(proc, cancel), daemon=True)
-            timer.start()
-            watcher.start()
-            error = ""
-            try:
-                for line in proc.stdout:
-                    if m := _PERCENT.match(line):
-                        progress(float(m.group(1)) / 100, "downloading from YouTube")
-                    elif line.startswith("ERROR"):
-                        error = line.strip()
-            finally:
-                proc.wait()
-                timer.cancel()
-        if cancel.is_set():
-            raise Cancelled
-        made = out / "audio.m4a"
-        if proc.returncode != 0 or not made.exists():
-            raise DownloadError(error[:300] or "yt-dlp failed")
-        target = config.cache_dir("downloads") / f"{out.name}.m4a"
-        os.replace(made, target)
-        return target
-    finally:
-        shutil.rmtree(out, ignore_errors=True)
-
-
-def _kill_on_cancel(proc: subprocess.Popen, cancel: threading.Event) -> None:
-    while proc.poll() is None:
-        if cancel.wait(0.3):
-            proc.kill()
-            return
-
-
 def from_youtube(track: dict, upgrade: bool, progress: Progress, cancel: threading.Event) -> Iterator[Path]:
-    if upgrade:  # YouTube never reaches the quality standard
-        return
+    if upgrade and (track["bitrate"] or 0) >= youtube.MIN_KBPS:
+        return  # 256 kbps would not be a real gain
+    if not youtube.configured():
+        raise DownloadError("sign in with YouTube Premium in Settings to get 256 kbps")
     progress(0.0, "searching YouTube")
     ids = _youtube_ids(track)
     if not ids:
@@ -264,13 +209,13 @@ def from_youtube(track: dict, upgrade: bool, progress: Progress, cancel: threadi
     problem = None
     for vid in ids:
         try:
-            path = _youtube_audio(vid, progress, cancel)
-        except DownloadError as e:
+            path = youtube.audio(vid, progress, cancel)
+        except YouTubeError as e:
             problem = e
             continue
         yield path
     if problem:
-        raise problem
+        raise DownloadError(str(problem))
 
 
 SOURCES: list[tuple[str, Callable[..., Iterator[Path]]]] = [("Soulseek", from_soulseek), ("YouTube", from_youtube)]
@@ -382,7 +327,9 @@ def _fetch(track: dict, upgrade: bool, progress: Progress, cancel: threading.Eve
             for path in source(track, upgrade, progress, cancel):
                 try:
                     tags = _check(track, path)
-                    if upgrade and db.quality_status(str(path), tags["bitrate"]) == "low":
+                    if name == "YouTube" and (tags["bitrate"] or 0) < youtube.MIN_KBPS:
+                        raise DownloadError("no 256 kbps version offered")
+                    if upgrade and name == "Soulseek" and db.quality_status(str(path), tags["bitrate"]) == "low":
                         raise DownloadError("the file is below 320 kbps")
                     progress(1.0, "saving")
                     return name, _save_file(track, path)

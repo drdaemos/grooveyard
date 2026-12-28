@@ -200,7 +200,7 @@ function DownloadButton({ t, onChanged }: { t: Track; onChanged: () => Promise<v
   };
   return (
     <TipButton
-      tip={running ? "Stop the download" : better ? "Look for a 320 kbps or lossless copy" : "Download"}
+      tip={running ? "Stop the download" : better ? "Look for a better copy" : "Download"}
       variant="ghost"
       size="icon"
       className={cn(!running && t.owned && !better && "invisible")}

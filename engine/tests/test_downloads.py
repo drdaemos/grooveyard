@@ -137,7 +137,7 @@ def test_file_is_tagged_named_and_attached(crate, tmp_path, monkeypatch, ext):
 @needs_ffmpeg
 def test_wrong_length_moves_on_to_the_next_source(crate, tmp_path, monkeypatch):
     _, tid = crate
-    sources(monkeypatch, Soulseek=[tone(tmp_path / "long.mp3", 20)], YouTube=[tone(tmp_path / "ok.m4a", 6, "128k")])
+    sources(monkeypatch, Soulseek=[tone(tmp_path / "long.mp3", 20)], YouTube=[tone(tmp_path / "ok.m4a", 6, "256k")])
     downloads.start([tid])
     assert finish(tid)["source"] == "YouTube"
     assert not (tmp_path / "long.mp3").exists()

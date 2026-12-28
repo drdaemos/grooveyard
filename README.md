@@ -29,8 +29,10 @@ copies are kept. To restore one, close the app, delete `grooveyard.db`, `groovey
 
 "Download missing" in a crate fetches the tracks that have no file: from Soulseek first, then
 YouTube. Soulseek needs its own username and password in Settings; the app shares no files there.
-Files go to `Grooveyard` in the first music folder unless Settings says otherwise. YouTube files are
-about 130 kbps and are marked, so a better copy can be fetched later; the old file stays on disk.
+YouTube needs a sign-in with a Premium account, for 256 kbps; lower YouTube quality is not saved.
+yt-dlp warns that YouTube may suspend accounts used this way, so the app fetches one at a time.
+Files go to `Grooveyard` in the first music folder unless Settings says otherwise. Files
+below 320 kbps are marked, so a better copy can be fetched later; the old file stays on disk.
 
 ## Engine without the app
 

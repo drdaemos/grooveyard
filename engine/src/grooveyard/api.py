@@ -12,7 +12,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import config, crates, db, discovery, djapps, downloads, jobs, library, phrasing, recommend, soulseek, spotify
+from . import config, crates, db, discovery, djapps, downloads, jobs, library, phrasing, recommend, soulseek, spotify, youtube
 
 log = logging.getLogger(__name__)
 TOKEN = os.environ.get("GROOVEYARD_TOKEN") or ""
@@ -140,6 +140,11 @@ def spotify_me():
 @app.get("/soulseek/me")
 def soulseek_me():
     return soulseek.verify_login()
+
+
+@app.get("/youtube/me")
+def youtube_me():
+    return youtube.verify_login()
 
 
 @app.post("/library/import")

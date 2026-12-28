@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, spotifyLogin, type Status } from "./api";
+import { api, spotifyLogin, youtubeLogin, type Status } from "./api";
 import { ErrorText } from "@/components/common";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -34,6 +34,7 @@ export function Settings({ status, onClose, onChanged }: { status: Status; onClo
   const [logout, setLogout] = useState(false);
   const [folder, setFolder] = useState(status.settings.download_folder);
   const [openPort, setOpenPort] = useState(status.settings.soulseek_open_port);
+  const [youtube, setYoutube] = useState<string | null>(null);
   const [soulseek, setSoulseek] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -80,6 +81,16 @@ export function Settings({ status, onClose, onChanged }: { status: Status; onClo
     }
   };
 
+  const checkYoutube = async () => {
+    setYoutube("asking YouTube for a 256 kbps song…");
+    try {
+      const r = await api<{ ok: boolean; error?: string }>("/youtube/me");
+      setYoutube(r.ok ? "Signed in. 256 kbps is available." : r.error ?? "failed");
+    } catch (e) {
+      setYoutube(String(e));
+    }
+  };
+
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="max-h-[90vh] overflow-auto sm:max-w-xl">
@@ -121,6 +132,47 @@ export function Settings({ status, onClose, onChanged }: { status: Status; onClo
             )}
             <span className="text-xs text-muted-foreground">{login ?? "Lists your playlists and adds kept tracks to them."}</span>
           </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="outline"
+              onClick={async () => {
+                setYoutube("Waiting for you to sign in…");
+                try {
+                  await youtubeLogin();
+                  onChanged();
+                  await checkYoutube();
+                } catch (e) {
+                  setYoutube(String(e));
+                }
+              }}
+            >
+              {status.secrets.YOUTUBE_COOKIES ? "Sign in to YouTube again" : "Sign in with YouTube Premium"}
+            </Button>
+            {status.secrets.YOUTUBE_COOKIES && (
+              <>
+                <Button variant="ghost" onClick={checkYoutube}>
+                  Check 256 kbps
+                </Button>
+                <Button
+                  variant="ghost"
+                  onClick={async () => {
+                    try {
+                      await api("/secrets/YOUTUBE_COOKIES", { method: "PUT", json: { value: "" } });
+                      setYoutube("Signed out.");
+                      onChanged();
+                    } catch (e) {
+                      setYoutube(String(e));
+                    }
+                  }}
+                >
+                  Sign out
+                </Button>
+              </>
+            )}
+            <span className="selectable text-xs text-muted-foreground">
+              {youtube ?? "Downloads at 256 kbps. YouTube does not allow downloaders and may suspend an account that uses one."}
+            </span>
+          </div>
           {SECRETS.map((s) => (
             <Field key={s.name}>
               <FieldLabel htmlFor={s.name}>
@@ -157,7 +209,7 @@ export function Settings({ status, onClose, onChanged }: { status: Status; onClo
           <Field>
             <FieldLabel htmlFor="download-folder">Download folder</FieldLabel>
             <Input id="download-folder" placeholder={status.download_folder} value={folder} onChange={(e) => setFolder(e.target.value)} />
-            <FieldDescription>Files are named “Artist - Title”. YouTube files are about 130 kbps.</FieldDescription>
+            <FieldDescription>Files are named “Artist - Title”.</FieldDescription>
           </Field>
           <Field>
             <FieldLabel htmlFor="folders">Music folders (one per line)</FieldLabel>
