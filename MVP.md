@@ -59,7 +59,7 @@ that fit it, and the owner previews, explores and keeps them.
   `crate_link_baseline`, `track_sync_baseline`, `sync_conflicts`) separate from taste `decisions`.
 - Sound, descriptor, tempo, key and phrasing analysis: Discogs-EffNet + acoustic descriptors (and
   optional Essentia ONNX heads), deeprhythm, S-KEY, and fast CPU DSP phrasing cached on demand.
-- Discovery uses PAM k-medoids seeds, per-source candidate quotas, YouTube audio excerpt /
+- Discovery uses PAM k-medoids seeds that move through the crate run by run, per-source candidate quotas, YouTube audio excerpt /
   cosine.club fallbacks for unpreviewed tracks, and lazy Spotify URI resolution on keep/push.
 - Each source sits behind one interface and can fail without breaking the others.
 - Cache everything fetched. Sources are slow, rate-limited and sometimes down.
