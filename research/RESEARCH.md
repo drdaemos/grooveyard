@@ -73,7 +73,7 @@ shares the style for 73% with `power=1` and 92% with `power=2`.
 | SpotAPI outage | One run failed every call for several minutes at the connection level, embed included, while curl reached the same page; it then recovered unchanged. Cause not reproduced. Treat it as intermittent and keep a fallback | tested |
 | SpotAPI playlist writes | Create, add, remove and reorder exist behind cookie login | read |
 | Discogs API | Label and release neighbours; 60 req/min with a token | read |
-| ListenBrainz | Only artist-level similarity is documented; probe failed | open |
+| ListenBrainz similar recordings (`labs.api.listenbrainz.org`, no key) | Similar tracks for 17 of 20 sample songs; none for Harlem Shake, Losing It and Sandstorm. Two data sets: the older one is better for pre-2020 tracks and has nothing newer. Raw lists put world-famous tracks next to unrelated ones (Billie Jean for Modjo). Dividing the score by the square root of the artist's total listens removes most of them. Calls take 5–20 s and connections drop often. A labs service, so it may change | tested |
 | 1001tracklists | No API; scrapers get blocked quickly | read |
 | DJ Mix Dataset (`mir-aidj/djmix-dataset`, one 11.6 MB JSON) | 5,040 MixesDB mixes, 74k unique tracks, ordered tracklists, YouTube id on 80% of slots. 90% of mixes are from 2010–2019; trance, techno, drum and bass and big-room heavy. 82% of tracks appear in only one mix, so "played next to" counts are mostly 1. 313 of 2,985 library tracks appear in it, 142 with three or more distinct neighbours. Verdict: a weak, optional extra source for the tracks it covers; not worth building early | tested |
 | Raveform | Not examined beyond its paper | read |

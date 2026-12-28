@@ -750,6 +750,7 @@ def _cached_colisten_votes(seed_ids: list[int]) -> dict[int, dict[int, int]]:
             artist_title = f"{s['artist']}|{s['title']}".lower()
             key_to_seeds[f"ytm:radio:{artist_title}"].append(sid)
             key_to_seeds[f"lastfm:similar:{artist_title}"].append(sid)
+            key_to_seeds[f"listenbrainz:similar:{artist_title}"].append(sid)
     if not key_to_seeds:
         return {}
 
