@@ -193,10 +193,10 @@ def test_title_alone_does_not_match_an_untagged_file():
 
 
 def test_owned_file_without_tempo_or_key_is_estimated(tmp_path, monkeypatch):
-    asked = []
+    asked = {}  # by file: workers analyse in parallel, in any order
 
     def fake_analyse(path, *, is_preview, duration_s=None, need_tempo_key=True):
-        asked.append(need_tempo_key)
+        asked[Path(path).name] = asked.get(Path(path).name, []) + [need_tempo_key]
         est = {"bpm_est": 128.0, "key_est": "8A"} if need_tempo_key else {}
         return {"embedding": np.ones(4, dtype=np.float32), "descriptors": {}, **est}
 
@@ -204,12 +204,12 @@ def test_owned_file_without_tempo_or_key_is_estimated(tmp_path, monkeypatch):
     full = db.upsert_track({"title": "A", "artist": "A", "file_path": str(_wav(tmp_path / "a.wav")), "bpm": 120.0, "key": "1A"})
     bare = db.upsert_track({"title": "B", "artist": "B", "file_path": str(_wav(tmp_path / "b.wav"))})
     recommend.analyse_library()
-    assert asked == [False, True]
+    assert asked == {"a.wav": [False], "b.wav": [True]}
 
     # analysed before estimates existed: filled in without a new sound analysis
     db.connect().execute("UPDATE analysis SET bpm_est=NULL, key_est=NULL WHERE track_id=?", (bare,))
     monkeypatch.setattr(audio, "tempo_key", lambda path, duration_s=None: {"bpm_est": 99.0, "key_est": None})
     recommend.analyse_library()
-    assert len(asked) == 2
+    assert asked == {"a.wav": [False], "b.wav": [True]}
     assert db.one("SELECT bpm_est, key_est FROM analysis WHERE track_id=?", (bare,)) == {"bpm_est": 99.0, "key_est": None}
     assert db.one("SELECT bpm_est FROM analysis WHERE track_id=?", (full,))["bpm_est"] is None
