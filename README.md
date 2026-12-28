@@ -21,6 +21,10 @@ cd app && npm install && npm run tauri dev
 The app's data is in `%APPDATA%\Grooveyard` (database, caches, `engine.log`). Secrets go to Windows
 Credential Manager through Settings; the repo-root `.env` is a fallback for development.
 
+On start, at most once a day, the database is copied to `backups` in that folder; the last five
+copies are kept. To restore one, close the app, delete `grooveyard.db`, `grooveyard.db-wal` and
+`grooveyard.db-shm`, and copy the backup in as `grooveyard.db`.
+
 ## Engine without the app
 
 ```

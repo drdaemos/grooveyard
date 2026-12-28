@@ -13,7 +13,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
@@ -510,6 +510,46 @@ def merge_tracks(keep_id: int, drop_id: int, conn: sqlite3.Connection | None = N
         _elect_primary_file(keep_id, conn)
 
 
+# ---------- backup ----------
+BACKUP_KEEP = 5
+BACKUP_EVERY = 86400
+
+
+def backup() -> Path | None:
+    """Copy the database to data_dir/backups, at most once a day, keeping the newest BACKUP_KEEP.
+
+    A database without crates is not copied, so an emptied one never pushes out good backups.
+    """
+    src_path = config.db_path()
+    if not src_path.is_file():
+        return None
+    folder = config.data_dir() / "backups"
+    folder.mkdir(exist_ok=True)
+    pattern = f"{src_path.stem}-????????-??????.db"
+    done = sorted(folder.glob(pattern))
+    if done and 0 <= time.time() - done[-1].stat().st_mtime < BACKUP_EVERY:
+        return None
+    dest = folder / f"{src_path.stem}-{time.strftime('%Y%m%d-%H%M%S')}.db"
+    tmp = folder / f"{src_path.stem}.part"
+    tmp.unlink(missing_ok=True)
+    with closing(sqlite3.connect(src_path, timeout=30)) as src:
+        if not src.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crates'").fetchone():
+            return None
+        if not src.execute("SELECT 1 FROM crates LIMIT 1").fetchone():
+            return None
+        with closing(sqlite3.connect(tmp)) as dst:
+            src.backup(dst)
+            dst.execute("PRAGMA journal_mode=DELETE")  # one self-contained file
+            check = dst.execute("PRAGMA quick_check").fetchone()[0]
+    if check != "ok":
+        tmp.unlink()
+        raise RuntimeError(f"database backup is damaged: {check}")
+    os.replace(tmp, dest)
+    for old in sorted(folder.glob(pattern))[:-BACKUP_KEEP]:
+        old.unlink(missing_ok=True)
+    return dest
+
+
 # ---------- cache ----------
 def cache_get(key: str, max_age: float) -> Any | None:
     r = connect().execute("SELECT value, fetched_at FROM cache WHERE key=?", (key,)).fetchone()
@@ -523,3 +563,7 @@ def cache_put(key: str, value: Any) -> None:
         "INSERT OR REPLACE INTO cache (key, value, fetched_at) VALUES (?, ?, ?)",
         (key, json.dumps(value, ensure_ascii=False), time.time()),
     )
+
+
+def cache_drop(*keys: str) -> None:
+    connect().executemany("DELETE FROM cache WHERE key=?", [(k,) for k in keys])

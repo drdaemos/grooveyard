@@ -6,6 +6,7 @@ playlists with process-running and automatic DB backup guards.
 """
 from __future__ import annotations
 
+import ntpath
 import os
 import shutil
 import string
@@ -105,22 +106,28 @@ def serato_crates() -> list[dict]:
     return [{"ref": stem, "name": _crate_name(stem), "drives": d} for stem, d in sorted(drives.items())]
 
 
-def serato_paths(ref: str, roots: list[Path] | None = None) -> list[str]:
-    """Track paths of a crate across every drive. `ref` is a crate stem, or (older links) a
-    .crate file path, which is read along with the same crate on the other drives."""
+def _crate_files(ref: str, roots: list[Path] | None = None) -> list[tuple[Path, Path]]:
+    """(_Serato_ folder, .crate file) for each drive that holds the crate."""
     roots = list(roots if roots is not None else serato_roots())
     if ref.lower().endswith(".crate"):
         own = Path(ref).parent.parent
         if own not in roots:
             roots.append(own)
         ref = Path(ref).stem
+    files = [(root, root / "Subcrates" / f"{ref}.crate") for root in roots]
+    return [(root, f) for root, f in files if f.is_file()]
+
+
+def serato_paths(ref: str, roots: list[Path] | None = None) -> list[str]:
+    """Track paths of a crate across every drive. `ref` is a crate stem, or (older links) a
+    .crate file path, which is read along with the same crate on the other drives."""
     paths: list[str] = []
-    for root in roots:
-        crate = root / "Subcrates" / f"{ref}.crate"
-        if not crate.is_file():
-            continue
+    for root, crate in _crate_files(ref, roots):
         drive = _root_drive(root)
-        for tag, value in _tlv(crate.read_bytes()):
+        records = list(_tlv(crate.read_bytes()))
+        if not any(tag == "vrsn" for tag, _ in records):  # an empty crate still has its header
+            raise ValueError(f"unreadable Serato crate file: {crate}")
+        for tag, value in records:
             if tag != "otrk":
                 continue
             for sub, v in _tlv(value):
@@ -130,11 +137,25 @@ def serato_paths(ref: str, roots: list[Path] | None = None) -> list[str]:
     return list(dict.fromkeys(paths))
 
 
-def serato_tracks(ref: str) -> list[int]:
-    """Track ids of a Serato crate's files, adding files the library does not know yet."""
-    ids = []
+def library_files() -> dict[str, int]:
+    """Track id by normalised path, for every file copy the library knows."""
+    return {
+        os.path.normcase(r["file_path"]): r["id"]
+        for r in db.rows(
+            "SELECT track_id AS id, file_path FROM track_files"
+            " UNION ALL SELECT id, file_path FROM tracks WHERE file_path IS NOT NULL"
+        )
+    }
+
+
+def serato_tracks(ref: str) -> tuple[list[int], list[str]]:
+    """Track ids of a Serato crate's files, adding files the library does not know yet, and the
+    paths that could not be added because the file is missing."""
+    if not _crate_files(ref):
+        raise FileNotFoundError("Serato crate not found; is its drive connected?")
+    ids, missing = [], []
     conn = db.connect()
-    known = {os.path.normcase(r["file_path"]): r["id"] for r in db.rows("SELECT id, file_path FROM tracks WHERE file_path IS NOT NULL")}
+    known = library_files()
     for p in serato_paths(ref):
         tid = known.get(os.path.normcase(p))
         if tid is None and os.path.exists(p):
@@ -142,7 +163,24 @@ def serato_tracks(ref: str) -> list[int]:
                 tid = db.upsert_track({"file_path": p, **_tags(Path(p))}, conn)
         if tid is not None:
             ids.append(tid)
-    return ids
+        else:
+            missing.append(p)
+    return list(dict.fromkeys(ids)), missing
+
+
+def serato_unreachable(ref: str, track_ids: list[int]) -> dict[int, str]:
+    """Which of these tracks may still be in the crate on a drive that is not connected, and the
+    drive. A file that the crate now lists under another drive letter does not count."""
+    connected = {_root_drive(r).upper() for r in serato_roots()}
+    listed = {ntpath.splitdrive(p)[1].lower() for p in serato_paths(ref)}
+    out: dict[int, str] = {}
+    for tid in track_ids:
+        for f in db.files_for_track(tid):
+            drive, tail = ntpath.splitdrive(f["file_path"])
+            if drive.upper() not in connected and tail.lower() not in listed and not os.path.exists(f["file_path"]):
+                out[tid] = drive.upper()
+                break
+    return out
 
 
 # ---------- Serato writers ----------

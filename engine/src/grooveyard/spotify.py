@@ -202,9 +202,11 @@ def _embed_entity(kind: str, sid: str) -> dict | None:
 def track_preview(track_uri: str) -> str | None:
     key = f"spotify:preview:{track_uri}"
     cached = db.cache_get(key, 30 * DAY)
-    if cached is not None:
+    if cached or db.cache_get(key, DAY) is not None:  # "no preview" is asked again after a day
         return cached or None
-    e = _embed_entity("track", _id(track_uri)) or {}
+    e = _embed_entity("track", _id(track_uri))
+    if e is None:  # the page did not load; that says nothing about the preview
+        return None
     url = (e.get("audioPreview") or {}).get("url") or ""
     db.cache_put(key, url)
     return url or None

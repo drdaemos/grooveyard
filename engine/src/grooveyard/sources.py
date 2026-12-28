@@ -53,12 +53,17 @@ class Source:
         return []
 
     def for_crate(self, crate: dict, seeds: list[Seed]) -> list[Candidate]:
+        """Candidates for all seeds. Raises only when every seed failed."""
         out: list[Candidate] = []
+        errors: list[Exception] = []
         for s in seeds:
             try:
                 out += self.for_seed(s)
             except Exception as e:  # noqa: BLE001
                 log.warning("%s failed for %s - %s: %s", self.name, s.artist, s.title, e)
+                errors.append(e)
+        if errors and len(errors) == len(seeds):
+            raise errors[-1]
         return out
 
 
@@ -77,11 +82,16 @@ class SpotifyPlaylistRecs(Source):
 
     def for_crate(self, crate: dict, seeds: list[Seed]) -> list[Candidate]:
         out: list[Candidate] = []
-        for link in db.rows("SELECT ref FROM crate_links WHERE crate_id=? AND kind='spotify'", (crate.get("id"),)):
+        errors: list[Exception] = []
+        links = db.rows("SELECT ref FROM crate_links WHERE crate_id=? AND kind='spotify'", (crate.get("id"),))
+        for link in links:
             try:
                 out += [_from_spotify(d, self.name) for d in spotify.playlist_recommendations(link["ref"])]
             except Exception as e:  # noqa: BLE001
                 log.warning("spotify recommendations failed for %s: %s", link["ref"], e)
+                errors.append(e)
+        if errors and len(errors) == len(links):
+            raise errors[-1]
         return out
 
     def for_seed(self, seed: Seed) -> list[Candidate]:
