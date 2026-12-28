@@ -14,7 +14,8 @@ from pathlib import Path
 import keyring
 
 APP = "Grooveyard"
-SECRET_NAMES = ("SPOTIFY_COOKIE", "COSINE_CLUB_API_KEY", "LASTFM_API_KEY", "SOULSEEK_USERNAME", "SOULSEEK_PASSWORD")
+SECRET_NAMES = ("SPOTIFY_COOKIE", "COSINE_CLUB_API_KEY", "LASTFM_API_KEY", "SOULSEEK_USERNAME", "SOULSEEK_PASSWORD", "YOUTUBE_COOKIES")
+CHUNK = 1000  # characters; Windows Credential Manager holds 1280 per entry
 _lock = threading.Lock()
 
 
@@ -66,10 +67,30 @@ def _dotenv() -> dict[str, str]:
     return {}
 
 
+_SPLIT = "split:"  # an entry "split:3" means the value is in name.0 to name.2
+
+
+def _parts(value: str | None) -> int:
+    return int(value[len(_SPLIT):]) if value and value.startswith(_SPLIT) else 0
+
+
+def _read(name: str) -> str | None:
+    value = keyring.get_password(APP, name)
+    n = _parts(value)
+    return "".join(keyring.get_password(APP, f"{name}.{i}") or "" for i in range(n)) if n else value
+
+
+def _forget(name: str) -> None:
+    try:
+        keyring.delete_password(APP, name)
+    except keyring.errors.PasswordDeleteError:
+        pass
+
+
 def get_secret(name: str) -> str | None:
     if os.environ.get("GROOVEYARD_NO_KEYRING") != "1":
         try:
-            value = keyring.get_password(APP, name)
+            value = _read(name)
             if value:
                 return value
         except Exception:  # noqa: BLE001  keyring backend unavailable
@@ -80,13 +101,20 @@ def get_secret(name: str) -> str | None:
 def set_secret(name: str, value: str | None) -> None:
     if name not in SECRET_NAMES:
         raise ValueError(f"unknown secret {name}")
-    if value:
-        keyring.set_password(APP, name, value)
+    old = _parts(keyring.get_password(APP, name))
+    if value and len(value) > CHUNK:
+        parts = [value[i:i + CHUNK] for i in range(0, len(value), CHUNK)]
+        for i, part in enumerate(parts):
+            keyring.set_password(APP, f"{name}.{i}", part)
+        keyring.set_password(APP, name, f"{_SPLIT}{len(parts)}")
     else:
-        try:
-            keyring.delete_password(APP, name)
-        except keyring.errors.PasswordDeleteError:
-            pass
+        parts = []
+        if value:
+            keyring.set_password(APP, name, value)
+        else:
+            _forget(name)
+    for i in range(len(parts), old):
+        _forget(f"{name}.{i}")
 
 
 def secret_status() -> dict[str, bool]:

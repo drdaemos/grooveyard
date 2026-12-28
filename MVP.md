@@ -46,7 +46,7 @@ that fit it, and the owner previews, explores and keeps them.
 | rekordbox opens a database with app-written playlists and metadata | DJ-app sync |
 | Serato reads crates and tags written by the app | DJ-app sync |
 | Soulseek finds the right version at 320 kbps or better for crate tracks | Streaming to disk |
-| YouTube Music Premium gives 256 kbps through current yt-dlp | Streaming to disk |
+| YouTube Music Premium gives 256 kbps through current yt-dlp, with the app's sign-in | YouTube downloads |
 | Tracklists and Reddit: coverage and relevance per crate | More sources |
 
 ## Build notes
