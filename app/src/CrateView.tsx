@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
+import { toast } from "sonner";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Add01Icon, ArrowRight01Icon, Cancel01Icon, RefreshIcon, Search01Icon, SparklesIcon, Tick02Icon } from "@hugeicons/core-free-icons";
-import { api, SOURCE_LABEL, spotifyLink, waitForJob, type Crate, type Job, type Link, type Rec, type Track } from "./api";
+import { Add01Icon, ArrowRight01Icon, Cancel01Icon, Download01Icon, RefreshIcon, Search01Icon, SparklesIcon, StopIcon, Tick02Icon } from "@hugeicons/core-free-icons";
+import { api, isDownloading, SOURCE_LABEL, spotifyLink, waitForJob, type Crate, type Job, type Link, type Rec, type Track } from "./api";
 import { SourcePicker, type Picked } from "./SourcePicker";
 import { TrackRow } from "./TrackList";
 import { CRATE_CHANGED } from "./Sidebar";
@@ -17,30 +18,56 @@ import { cn } from "@/lib/utils";
 type Scope = "outside" | "library";
 type Tab = Scope | "crate";
 
+const PAGE = 150;
+
 function useRecs(crateId: number, seed: number, scope: Scope) {
   const [recs, setRecs] = useState<Rec[]>([]);
-  const load = useCallback(
-    () => api<Rec[]>(`/crates/${crateId}/recommendations?scope=${scope}&seed=${seed}&limit=150`).then(setRecs),
-    [crateId, seed, scope],
-  );
+  const [limit, setLimit] = useState(PAGE);
+  const [hasMore, setHasMore] = useState(false);
+  const load = useCallback(async () => {
+    // One extra row tells whether there is more to load.
+    const rows = await api<Rec[]>(`/crates/${crateId}/recommendations?scope=${scope}&seed=${seed}&limit=${limit + 1}`);
+    setRecs(rows.slice(0, limit));
+    setHasMore(rows.length > limit);
+  }, [crateId, seed, scope, limit]);
   useEffect(() => {
     void load();
   }, [load]);
-  return { recs, setRecs, load };
+  return { recs, setRecs, load, hasMore, loadMore: () => setLimit((n) => n + PAGE) };
 }
 
-function Count({ n }: { n: number }) {
-  return <span className="text-muted-foreground tabular-nums">{n}</span>;
+type Recs = ReturnType<typeof useRecs>;
+type OnDecide = (r: Rec, decision: "keep" | "reject", list: Recs) => Promise<void>;
+
+function LoadMore({ list }: { list: Recs }) {
+  if (!list.hasMore) return null;
+  return (
+    <div className="flex justify-center py-3">
+      <Button variant="outline" onClick={list.loadMore}>
+        Load more
+      </Button>
+    </div>
+  );
 }
 
-/** Keep, reject and explore buttons for a recommendation. */
-function Decide({ onKeep, onReject, onExplore }: { onKeep: () => void; onReject: () => void; onExplore: () => void }) {
+function Count({ n, more }: { n: number; more?: boolean }) {
+  return (
+    <span className="text-muted-foreground tabular-nums">
+      {n}
+      {more && "+"}
+    </span>
+  );
+}
+
+/** Keep, reject and explore buttons for a recommendation. A track already in the crate can only be explored. */
+function Decide({ added, onKeep, onReject, onExplore }: { added: boolean; onKeep: () => void; onReject: () => void; onExplore: () => void }) {
+  const hidden = added && "invisible";
   return (
     <>
-      <TipButton tip="Keep in this crate" variant="ghost" size="icon" className="text-success hover:text-success" onClick={onKeep}>
+      <TipButton tip="Keep in this crate" variant="ghost" size="icon" className={cn("text-success hover:text-success", hidden)} onClick={onKeep}>
         <Icon icon={Tick02Icon} />
       </TipButton>
-      <TipButton tip="Not for this crate" variant="ghost" size="icon" className="text-destructive hover:text-destructive" onClick={onReject}>
+      <TipButton tip="Not for this crate" variant="ghost" size="icon" className={cn("text-destructive hover:text-destructive", hidden)} onClick={onReject}>
         <Icon icon={Cancel01Icon} />
       </TipButton>
       <TipButton tip="Explore from here" variant="ghost" size="icon" onClick={onExplore}>
@@ -56,12 +83,25 @@ function failedSources(j: Job): string | null {
   return failed.length ? `No answer from ${failed.join(", ")}; suggestions come from the other sources.` : null;
 }
 
-function Explore({ crateId, trail, setTrail, onKept }: { crateId: number; trail: Track[]; setTrail: (t: Track[]) => void; onKept: () => void }) {
+function Explore({
+  crateId,
+  trail,
+  setTrail,
+  inCrate,
+  onDecide,
+}: {
+  crateId: number;
+  trail: Track[];
+  setTrail: (t: Track[]) => void;
+  inCrate: Set<number>;
+  onDecide: OnDecide;
+}) {
   const seed = trail[trail.length - 1];
   const [scope, setScope] = useState<Scope>("outside");
   const [job, setJob] = useState<Job | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const { recs, setRecs, load } = useRecs(crateId, seed.id, scope);
+  const list = useRecs(crateId, seed.id, scope);
+  const { recs, load } = list;
 
   const run = useCallback(async () => {
     setError(null);
@@ -83,12 +123,6 @@ function Explore({ crateId, trail, setTrail, onKept }: { crateId: number; trail:
       cancelled = true;
     };
   }, [crateId, seed.id, run]);
-
-  const decide = async (r: Rec, decision: "keep" | "reject") => {
-    setRecs((rs) => rs.filter((x) => x.id !== r.id));
-    await api(`/crates/${crateId}/decisions`, { method: "POST", json: { track_id: r.id, decision } }).catch((e) => setError(String(e)));
-    if (decision === "keep") onKept();
-  };
 
   return (
     <aside className="flex w-[min(440px,42%)] shrink-0 flex-col gap-2 border-l pl-4">
@@ -133,13 +167,47 @@ function Explore({ crateId, trail, setTrail, onKept }: { crateId: number; trail:
               key={r.id}
               t={r}
               compact
-              actions={<Decide onKeep={() => decide(r, "keep")} onReject={() => decide(r, "reject")} onExplore={() => setTrail([...trail, r])} />}
+              added={inCrate.has(r.id)}
+              actions={
+                <Decide
+                  added={inCrate.has(r.id)}
+                  onKeep={() => onDecide(r, "keep", list)}
+                  onReject={() => onDecide(r, "reject", list)}
+                  onExplore={() => setTrail([...trail, r])}
+                />
+              }
             />
           ))}
+          <LoadMore list={list} />
           {job?.status !== "running" && recs.length === 0 && <div className="p-4 text-xs text-muted-foreground">Nothing yet.</div>}
         </div>
       </ScrollArea>
     </aside>
+  );
+}
+
+/** Download a track, look for a better copy of a low-quality one, or stop a running download. */
+function DownloadButton({ t, onChanged }: { t: Track; onChanged: () => Promise<void> }) {
+  const running = isDownloading(t);
+  const better = t.owned && t.quality === "low";
+  const call = async () => {
+    try {
+      await api(`/tracks/${t.id}/download`, { method: running ? "DELETE" : "POST" });
+      await onChanged();
+    } catch (e) {
+      toast.error(String(e));
+    }
+  };
+  return (
+    <TipButton
+      tip={running ? "Stop the download" : better ? "Look for a 320 kbps or lossless copy" : "Download"}
+      variant="ghost"
+      size="icon"
+      className={cn(!running && t.owned && !better && "invisible")}
+      onClick={call}
+    >
+      <Icon icon={running ? StopIcon : Download01Icon} />
+    </TipButton>
   );
 }
 
@@ -222,6 +290,29 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
     return () => window.removeEventListener(CRATE_CHANGED, onChange);
   }, [crateId, loadCrate]);
 
+  // Follow downloads until the last one ends.
+  const downloading = tracks.filter(isDownloading).length;
+  useEffect(() => {
+    if (!downloading) return;
+    const t = setInterval(() => void loadCrate().catch(() => {}), 1500);
+    return () => {
+      clearInterval(t);
+      onChanged(); // a download ended or was added; the sidebar counts files
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [downloading, loadCrate]);
+
+  const downloadMissing = async () => {
+    setError(null);
+    try {
+      await api(`/crates/${crateId}/download`, { method: downloading ? "DELETE" : "POST" });
+      if (!downloading) setTab("crate");
+      await loadCrate();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
   const track = async (j: Job) => {
     setError(null);
     try {
@@ -241,13 +332,27 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
     }
   };
 
-  const decide = async (r: Rec, decision: "keep" | "reject", list: ReturnType<typeof useRecs>) => {
-    list.setRecs((rs) => rs.filter((x) => x.id !== r.id));
+  const undoReject = async (r: Rec, list: Recs) => {
+    try {
+      await api(`/crates/${crateId}/decisions`, { method: "POST", json: { track_id: r.id, decision: "undo" } });
+      await list.load();
+    } catch (e) {
+      toast.error(String(e));
+    }
+  };
+
+  const decide: OnDecide = async (r, decision, list) => {
+    // A kept track stays in the list, marked as added; a rejected one leaves it.
+    if (decision === "keep") setTracks((ts) => (ts.some((t) => t.id === r.id) ? ts : [...ts, r]));
+    else list.setRecs((rs) => rs.filter((x) => x.id !== r.id));
     try {
       const res = await api<{ push_error?: string }>(`/crates/${crateId}/decisions`, { method: "POST", json: { track_id: r.id, decision } });
       if (res.push_error) setError(`Kept, but not added to Spotify yet: ${res.push_error}`);
+      if (decision === "reject")
+        toast(`Rejected “${r.title}”`, { duration: 10000, action: { label: "Undo", onClick: () => void undoReject(r, list) } });
     } catch (e) {
       setError(String(e));
+      await list.load().catch(() => {});
     }
     if (decision === "keep") {
       await loadCrate();
@@ -312,6 +417,8 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
   if (!crate) return <main className="min-h-0" />;
   const busy = job?.status === "running";
   const list = tab === "outside" ? outside : library;
+  const missing = tracks.filter((t) => !t.owned).length;
+  const inCrate = new Set(tracks.map((t) => t.id));
 
   return (
     <main className="flex min-h-0 min-w-0 flex-col gap-3 px-5 pt-4">
@@ -369,6 +476,13 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
               </Button>
             </Tip>
           )}
+          {(missing > 0 || downloading > 0) && (
+            <Tip tip={downloading ? "Stop the downloads of this crate" : "Fetch the tracks that have no file, from Soulseek first, then YouTube"}>
+              <Button variant="outline" size="lg" onClick={downloadMissing}>
+                <Icon icon={downloading ? StopIcon : Download01Icon} /> {downloading ? `Stop ${downloading} downloads` : `Download ${missing} missing`}
+              </Button>
+            </Tip>
+          )}
           <Button size="lg" onClick={() => start(`/crates/${crateId}/recommend`)} disabled={busy || tracks.length === 0}>
             <Icon icon={SparklesIcon} /> Find tracks that fit
           </Button>
@@ -381,10 +495,10 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
           <Tabs value={tab} onValueChange={(v) => setTab(v as Tab)}>
             <TabsList>
               <TabsTrigger value="outside">
-                From outside <Count n={outside.recs.length} />
+                From outside <Count n={outside.recs.length} more={outside.hasMore} />
               </TabsTrigger>
               <TabsTrigger value="library">
-                From your library <Count n={library.recs.length} />
+                From your library <Count n={library.recs.length} more={library.hasMore} />
               </TabsTrigger>
               <TabsTrigger value="crate">
                 In this crate <Count n={tracks.length} />
@@ -409,6 +523,7 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
                       t={t}
                       actions={
                         <>
+                          <DownloadButton t={t} onChanged={loadCrate} />
                           <TipButton tip="Explore from here" variant="ghost" size="icon" onClick={() => setTrail([t])}>
                             <Icon icon={ArrowRight01Icon} />
                           </TipButton>
@@ -423,9 +538,18 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
                     <TrackRow
                       key={r.id}
                       t={r}
-                      actions={<Decide onKeep={() => decide(r, "keep", list)} onReject={() => decide(r, "reject", list)} onExplore={() => setTrail([r])} />}
+                      added={inCrate.has(r.id)}
+                      actions={
+                        <Decide
+                          added={inCrate.has(r.id)}
+                          onKeep={() => decide(r, "keep", list)}
+                          onReject={() => decide(r, "reject", list)}
+                          onExplore={() => setTrail([r])}
+                        />
+                      }
                     />
                   ))}
+              {tab !== "crate" && <LoadMore list={list} />}
               {tab !== "crate" && list.recs.length === 0 && !busy && (
                 <Empty className="py-16">
                   <EmptyDescription>
@@ -443,10 +567,8 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
             crateId={crateId}
             trail={trail}
             setTrail={setTrail}
-            onKept={() => {
-              void loadCrate();
-              onChanged();
-            }}
+            inCrate={inCrate}
+            onDecide={decide}
           />
         )}
       </div>

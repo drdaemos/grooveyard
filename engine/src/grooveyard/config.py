@@ -14,7 +14,7 @@ from pathlib import Path
 import keyring
 
 APP = "Grooveyard"
-SECRET_NAMES = ("SPOTIFY_COOKIE", "COSINE_CLUB_API_KEY", "LASTFM_API_KEY")
+SECRET_NAMES = ("SPOTIFY_COOKIE", "COSINE_CLUB_API_KEY", "LASTFM_API_KEY", "SOULSEEK_USERNAME", "SOULSEEK_PASSWORD")
 _lock = threading.Lock()
 
 
@@ -41,6 +41,8 @@ def db_path() -> Path:
 class Settings:
     music_folders: list[str] = field(default_factory=list)
     use_rekordbox: bool = True
+    download_folder: str = ""         # empty = "Grooveyard" in the first music folder
+    soulseek_open_port: bool = False  # ask the router (UPnP) to let other users connect
 
     @classmethod
     def load(cls) -> "Settings":

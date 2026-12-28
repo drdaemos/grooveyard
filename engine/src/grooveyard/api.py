@@ -12,7 +12,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import config, crates, db, discovery, djapps, jobs, library, phrasing, recommend, spotify
+from . import config, crates, db, discovery, djapps, downloads, jobs, library, phrasing, recommend, soulseek, spotify
 
 log = logging.getLogger(__name__)
 TOKEN = os.environ.get("GROOVEYARD_TOKEN") or ""
@@ -24,6 +24,7 @@ async def lifespan(_: FastAPI):
         db.backup()  # before migrations touch the database
     except Exception:  # noqa: BLE001  a failed backup must not stop the app
         log.exception("database backup failed")
+    downloads.clear_cache()
     db.connect()  # run schema & migrations once before accepting concurrent UI requests
     spotify.warm_playlists()  # so the playlist picker opens instantly
     yield
@@ -69,7 +70,9 @@ SELECT t.id, t.title, t.artist, t.album, t.genre, t.year, t.duration_ms, t.spoti
        t.image_url, t.file_path IS NOT NULL AS owned,
        COALESCE(t.bpm, a.bpm_est) AS bpm, COALESCE(t.key, a.key_est) AS key,
        (t.file_path IS NOT NULL OR t.preview_url IS NOT NULL OR t.spotify_uri IS NOT NULL OR t.youtube_id IS NOT NULL) AS playable,
-       a.embedding IS NOT NULL AS analysed
+       a.embedding IS NOT NULL AS analysed,
+       (SELECT f.quality_status FROM track_files f WHERE f.track_id=t.id AND f.is_primary=1) AS quality,
+       CASE WHEN t.file_path IS NOT NULL THEN t.bitrate END AS bitrate
 FROM tracks t LEFT JOIN analysis a ON a.track_id = t.id
 """
 
@@ -92,7 +95,9 @@ def status():
     s = config.Settings.load()
     return {
         "library": recommend.library_status(),
-        "settings": {"music_folders": s.music_folders, "use_rekordbox": s.use_rekordbox},
+        "settings": {"music_folders": s.music_folders, "use_rekordbox": s.use_rekordbox,
+                     "download_folder": s.download_folder, "soulseek_open_port": s.soulseek_open_port},
+        "download_folder": str(downloads.folder()),
         "secrets": config.secret_status(),
         "sources": [src.name for src in __import__("grooveyard.sources", fromlist=["all_sources"]).all_sources()],
         "jobs": jobs.active(),
@@ -106,6 +111,13 @@ def put_settings(body: dict = Body(...)):
         s.music_folders = [f for f in body["music_folders"] if f]
     if "use_rekordbox" in body:
         s.use_rekordbox = bool(body["use_rekordbox"])
+    if "download_folder" in body:
+        chosen = (body["download_folder"] or "").strip()
+        if chosen and not os.path.isabs(chosen):
+            raise ValueError("The download folder needs a full path, such as E:\\Music\\Grooveyard")
+        s.download_folder = chosen
+    if "soulseek_open_port" in body:
+        s.soulseek_open_port = bool(body["soulseek_open_port"])
     s.save()
     return {"ok": True}
 
@@ -115,12 +127,19 @@ def put_secret(name: str, body: dict = Body(...)):
     config.set_secret(name, (body.get("value") or "").strip() or None)
     if name == "SPOTIFY_COOKIE":
         spotify.warm_playlists()
+    if name.startswith("SOULSEEK_"):
+        soulseek.disconnect()
     return config.secret_status()
 
 
 @app.get("/spotify/me")
 def spotify_me():
     return spotify.verify_login()
+
+
+@app.get("/soulseek/me")
+def soulseek_me():
+    return soulseek.verify_login()
 
 
 @app.post("/library/import")
@@ -229,7 +248,8 @@ def get_crate(cid: int):
         + " JOIN crate_tracks ct ON ct.track_id=t.id WHERE ct.crate_id=? ORDER BY ct.position IS NULL, ct.position, ct.added_at",
         (cid,),
     )
-    return {"crate": crate, "links": crates.links(cid), "tracks": [_track(t) for t in tracks]}
+    states = downloads.states([t["id"] for t in tracks])
+    return {"crate": crate, "links": crates.links(cid), "tracks": [{**_track(t), "download": states.get(t["id"])} for t in tracks]}
 
 
 @app.post("/crates/{cid}/tracks")
@@ -243,6 +263,30 @@ def remove_crate_track(cid: int, tid: int):
     return crates.remove_track(cid, tid)
 
 
+@app.post("/crates/{cid}/download")
+def download_missing(cid: int):
+    """Fetch every crate track that has no file."""
+    return {"queued": downloads.start(downloads.missing(cid))}
+
+
+@app.delete("/crates/{cid}/download")
+def stop_crate_downloads(cid: int):
+    downloads.cancel([r["track_id"] for r in db.rows("SELECT track_id FROM crate_tracks WHERE crate_id=?", (cid,))])
+    return {"ok": True}
+
+
+@app.post("/tracks/{tid}/download")
+def download_track(tid: int):
+    """Fetch one track, or a better copy when its file is below the quality standard."""
+    return {"queued": downloads.start([tid])}
+
+
+@app.delete("/tracks/{tid}/download")
+def stop_download(tid: int):
+    downloads.cancel([tid])
+    return {"ok": True}
+
+
 @app.post("/crates/{cid}/recommend")
 def start_recommend(cid: int, body: dict = Body(default={})):
     seed = int(body.get("seed_track_id") or 0)
@@ -251,13 +295,13 @@ def start_recommend(cid: int, body: dict = Body(default={})):
 
 @app.get("/crates/{cid}/recommendations")
 def get_recommendations(cid: int, scope: str = "outside", seed: int = 0, limit: int = 100):
+    """Best suggestions first. Tracks added to the crate stay in the list until the next search."""
     recs = db.rows(
         TRACK_SQL.replace("SELECT ", "SELECT r.score, r.sound, r.tempo AS tempo_fit, r.key AS key_fit, r.agreement, r.crate_fit, r.sources, r.created_at, ", 1)
         + " JOIN recommendations r ON r.track_id=t.id"
-        " LEFT JOIN decisions d ON d.crate_id=r.crate_id AND d.track_id=r.track_id"
-        " LEFT JOIN crate_tracks ct ON ct.crate_id=r.crate_id AND ct.track_id=r.track_id"
-        " WHERE r.crate_id=? AND r.seed_id=? AND r.scope=? AND d.track_id IS NULL AND ct.track_id IS NULL"
-        " ORDER BY r.score DESC LIMIT ?",
+        " LEFT JOIN decisions d ON d.crate_id=r.crate_id AND d.track_id=r.track_id AND d.decision='reject'"
+        " WHERE r.crate_id=? AND r.seed_id=? AND r.scope=? AND d.track_id IS NULL"
+        " ORDER BY r.score DESC, r.track_id LIMIT ?",
         (cid, seed, scope, limit),
     )
     for r in recs:

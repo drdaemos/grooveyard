@@ -11,7 +11,7 @@ library and from outside it, preview, explore and keep. Scope is in `IDEA.md`, t
 
 ## Run
 
-Requires uv, Node and Rust.
+Requires uv, Node and Rust, and ffmpeg for YouTube downloads (`winget install ffmpeg`).
 
 ```
 cd engine && uv sync
@@ -24,6 +24,13 @@ Credential Manager through Settings; the repo-root `.env` is a fallback for deve
 On start, at most once a day, the database is copied to `backups` in that folder; the last five
 copies are kept. To restore one, close the app, delete `grooveyard.db`, `grooveyard.db-wal` and
 `grooveyard.db-shm`, and copy the backup in as `grooveyard.db`.
+
+## Downloads
+
+"Download missing" in a crate fetches the tracks that have no file: from Soulseek first, then
+YouTube. Soulseek needs its own username and password in Settings; the app shares no files there.
+Files go to `Grooveyard` in the first music folder unless Settings says otherwise. YouTube files are
+about 130 kbps and are marked, so a better copy can be fetched later; the old file stays on disk.
 
 ## Engine without the app
 

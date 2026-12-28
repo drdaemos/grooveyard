@@ -115,3 +115,29 @@ def test_bad_spotify_link_is_rejected(monkeypatch):
     r = c.post(f"/crates/{cid}/links", json={"kind": "spotify", "ref": "https://open.spotify.com/track/2NQhQlcVAcDRN3jf6FDTlm"})
     assert r.status_code == 400
     assert c.post(f"/crates/{cid}/links", json={"kind": "tidal", "ref": "x"}).status_code == 400
+
+
+def test_suggestions_keep_added_tracks_hide_rejected_and_page(monkeypatch):
+    c = _client(monkeypatch)
+    from grooveyard import crates, db
+
+    cid = crates.create("C")
+    ids = [db.upsert_track({"artist": f"A{i}", "title": f"T{i}"}) for i in range(4)]
+    for i, tid in enumerate(ids):
+        db.connect().execute(
+            "INSERT INTO recommendations (crate_id, track_id, scope, score, created_at) VALUES (?, ?, 'outside', ?, 0)",
+            (cid, tid, 1 - i / 10),
+        )
+
+    def listed(limit=100):
+        return [r["id"] for r in c.get(f"/crates/{cid}/recommendations?limit={limit}").json()]
+
+    def decide(tid, decision):
+        assert c.post(f"/crates/{cid}/decisions", json={"track_id": tid, "decision": decision}).status_code == 200
+
+    assert listed(2) == ids[:2]
+    decide(ids[0], "keep")
+    decide(ids[1], "reject")
+    assert listed() == [ids[0], ids[2], ids[3]]
+    decide(ids[1], "undo")
+    assert listed() == ids

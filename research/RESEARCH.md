@@ -47,12 +47,16 @@ codebase.
 | 4 of 60 files failed to load through S-KEY's torchaudio loader while librosa loaded them; decode with one loader and pass arrays | tested |
 | Model weights are CC BY-NC-SA 4.0: personal use only | read |
 
-Preprocessing used for the model (an approximation of Essentia's, good enough for the results
-above): mono 16 kHz; mel spectrogram with `n_fft=512, hop=256, n_mels=96, fmin=0, fmax=8000,
-power=1, center=False`; `log10(1 + 10000·mel)`; split into non-overlapping patches of 128
+Preprocessing for the model, matching Essentia's (embedding cosine 1.00 on 10 previews): mono
+16 kHz; mel spectrogram with `n_fft=512, hop=256, n_mels=96, fmin=0, fmax=8000, power=2,
+center=False`; `log10(1 + 10000·mel)`; split into non-overlapping patches of 128
 frames; input tensor `melspectrogram` of shape `[n, 128, 96]`; take output `embeddings`
 (1280-d), mean over patches, L2-normalise. For local files the eval used 60 s from the middle
 of the track.
+
+Sound results from our own embeddings in this document were measured with `power=1`, wrong input
+for the model (cosine 0.44 to Essentia's), and need a new run. On 60 previews in 10 styles, the closest track
+shares the style for 73% with `power=1` and 92% with `power=2`.
 
 ### Discovery sources
 
@@ -69,7 +73,7 @@ of the track.
 | SpotAPI outage | One run failed every call for several minutes at the connection level, embed included, while curl reached the same page; it then recovered unchanged. Cause not reproduced. Treat it as intermittent and keep a fallback | tested |
 | SpotAPI playlist writes | Create, add, remove and reorder exist behind cookie login | read |
 | Discogs API | Label and release neighbours; 60 req/min with a token | read |
-| ListenBrainz | Only artist-level similarity is documented; probe failed | open |
+| ListenBrainz similar recordings (`labs.api.listenbrainz.org`, no key) | Similar tracks for 17 of 20 sample songs; none for Harlem Shake, Losing It and Sandstorm. Two data sets: the older one is better for pre-2020 tracks and has nothing newer. Raw lists put world-famous tracks next to unrelated ones (Billie Jean for Modjo). Dividing the score by the square root of the artist's total listens removes most of them. Calls take 5–20 s and connections drop often. A labs service, so it may change | tested |
 | 1001tracklists | No API; scrapers get blocked quickly | read |
 | DJ Mix Dataset (`mir-aidj/djmix-dataset`, one 11.6 MB JSON) | 5,040 MixesDB mixes, 74k unique tracks, ordered tracklists, YouTube id on 80% of slots. 90% of mixes are from 2010–2019; trance, techno, drum and bass and big-room heavy. 82% of tracks appear in only one mix, so "played next to" counts are mostly 1. 313 of 2,985 library tracks appear in it, 142 with three or more distinct neighbours. Verdict: a weak, optional extra source for the tracks it covers; not worth building early | tested |
 | Raveform | Not examined beyond its paper | read |

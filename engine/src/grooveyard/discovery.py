@@ -209,6 +209,50 @@ def pick_medoid_seeds(track_ids: list[int], vecs: dict[int, np.ndarray], n: int 
     return [with_vec[medoids[s]] for s in ordered_slots]
 
 
+def pick_rotating_seeds(
+    track_ids: list[int], vecs: dict[int, np.ndarray], last_used: dict[int, float], n: int = 8
+) -> list[int]:
+    """Up to `n` seeds that move through the crate run by run.
+
+    The first run gets the medoids. Later runs take, from each of the same clusters, the unused track
+    closest to its medoid, so every run still covers the whole crate. Spare places go to other unused
+    tracks, then to the ones used longest ago.
+    """
+    medoids = pick_medoid_seeds(track_ids, vecs, n)
+    if not any(t in last_used for t in track_ids):
+        return medoids
+    unique_ids = list(dict.fromkeys(track_ids))
+    centres = [(m, _unit_vec(vecs.get(m))) for m in medoids]
+    centres = [(m, v) for m, v in centres if v is not None]
+    clusters: dict[int, list[tuple[float, int]]] = {m: [] for m, _ in centres}
+    loose: list[int] = []
+    for tid in unique_ids:
+        if tid in last_used:
+            continue
+        v = _unit_vec(vecs.get(tid))
+        if v is None or not centres:
+            loose.append(tid)
+            continue
+        sims = [float(v @ c) if v.size == c.size else -1.0 for _, c in centres]
+        best = int(np.argmax(sims))
+        clusters[centres[best][0]].append((-sims[best], tid))
+    queues = [[tid for _, tid in sorted(members)] for members in clusters.values()]
+    chosen: list[int] = []
+    for depth in range(max((len(q) for q in queues), default=0)):
+        chosen += [q[depth] for q in queues if depth < len(q)]
+    chosen += loose
+    chosen += sorted((t for t in unique_ids if t in last_used), key=lambda t: (last_used[t], t))
+    return chosen[: max(n, 0)]
+
+
+def _unit_vec(vec: np.ndarray | None) -> np.ndarray | None:
+    if vec is None:
+        return None
+    arr = np.asarray(vec, dtype=np.float32).ravel()
+    norm = float(np.linalg.norm(arr)) if arr.size else 0.0
+    return arr / norm if math.isfinite(norm) and norm > 0.0 else None
+
+
 # ---------- stratified per-source candidate selection ----------
 def select_candidates_with_quotas(
     groups: dict[str, list[Candidate]],
@@ -297,12 +341,10 @@ def _find_cached_excerpt(cache_dir: Path, youtube_id: str) -> Path | None:
 
 
 def _ytdlp_command_prefix() -> list[str] | None:
-    exe = shutil.which("yt-dlp")
-    if exe:
-        return [exe]
-    if importlib.util.find_spec("yt_dlp") is not None:
+    if importlib.util.find_spec("yt_dlp") is not None:  # the engine's own copy, kept current with it
         return [sys.executable, "-m", "yt_dlp"]
-    return None
+    exe = shutil.which("yt-dlp")
+    return [exe] if exe else None
 
 
 def _should_retry_without_sections(stderr: str, returncode: int) -> bool:

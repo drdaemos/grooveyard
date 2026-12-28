@@ -99,7 +99,7 @@ def embed(y16k: np.ndarray) -> np.ndarray | None:
     import librosa
 
     mel = librosa.feature.melspectrogram(
-        y=y16k, sr=16000, n_fft=512, hop_length=256, n_mels=96, power=1.0, fmin=0, fmax=8000, center=False
+        y=y16k, sr=16000, n_fft=512, hop_length=256, n_mels=96, power=2.0, fmin=0, fmax=8000, center=False
     )
     mel = np.log10(1 + 10000 * mel).T.astype(np.float32)
     k = mel.shape[0] // 128
@@ -328,6 +328,12 @@ def classify_heads(embedding: np.ndarray | None, *, download: bool = False) -> d
             log.debug("essentia head %s inference failed: %s", name, e)
             continue
     return out
+
+
+def tempo_key(path: str | Path, duration_s: float | None = None) -> dict:
+    """Tempo and key of a local file, from 60 s in the middle."""
+    y22 = load(path, 22050, duration=60, middle_of=duration_s)
+    return {"bpm_est": tempo(y22, 22050), "key_est": key(y22, 22050)}
 
 
 def analyse(path: str | Path, *, is_preview: bool, duration_s: float | None = None, need_tempo_key: bool = True) -> dict:

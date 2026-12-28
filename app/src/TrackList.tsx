@@ -1,6 +1,6 @@
 import type { DragEvent, ReactNode } from "react";
 import { PauseIcon, PlayIcon } from "@hugeicons/core-free-icons";
-import type { Rec, Track } from "./api";
+import { isDownloading, type Rec, type Track } from "./api";
 import { usePlayer } from "./Player";
 import { Icon, Tip } from "@/components/common";
 import { Badge } from "@/components/ui/badge";
@@ -49,7 +49,37 @@ export function Cover({ src, className }: { src: string | null; className?: stri
   );
 }
 
-export function TrackRow({ t, actions, compact }: { t: Track | Rec; actions?: ReactNode; compact?: boolean }) {
+/** What happens to a track's file: a running download, a failed one, or a file below 320 kbps. */
+function FileState({ t }: { t: Track }) {
+  const d = t.download;
+  if (d && isDownloading(t))
+    return (
+      <Badge variant="outline" className="tabular-nums">
+        {d.message ?? d.status}
+        {d.progress > 0 && ` ${Math.round(d.progress * 100)}%`}
+      </Badge>
+    );
+  if (d?.status === "failed")
+    return (
+      <Tip tip={d.error}>
+        <Badge variant="outline" className="border-destructive/40 text-destructive">
+          {t.owned ? "no better copy" : "not downloaded"}
+        </Badge>
+      </Tip>
+    );
+  if (t.owned && t.quality === "low")
+    return (
+      <Tip tip={`Below 320 kbps${d?.source ? `, from ${d.source}` : ""}`}>
+        <Badge variant="outline" className="border-warning/40 text-warning tabular-nums">
+          {t.bitrate} kbps
+        </Badge>
+      </Tip>
+    );
+  return null;
+}
+
+/** `added` marks a suggestion that is in the crate now; it stays draggable to other crates. */
+export function TrackRow({ t, actions, compact, added }: { t: Track | Rec; actions?: ReactNode; compact?: boolean; added?: boolean }) {
   const { current, playing, toggle } = usePlayer();
   const isCurrent = current?.id === t.id;
   const rec = "score" in t ? (t as Rec) : null;
@@ -77,7 +107,14 @@ export function TrackRow({ t, actions, compact }: { t: Track | Rec; actions?: Re
       <Cover src={t.image_url} />
       <div className="min-w-0">
         <div className="truncate text-sm">{t.title}</div>
-        <div className="truncate text-xs text-muted-foreground">{t.artist}</div>
+        <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+          <span className="truncate">{t.artist}</span>
+          {added && (
+            <Badge variant="outline" className="h-4 shrink-0 border-success/40 px-1.5 text-success">
+              added
+            </Badge>
+          )}
+        </div>
       </div>
       {!compact && (
         <div className="hidden justify-end gap-1 @3xl:flex">
@@ -86,6 +123,7 @@ export function TrackRow({ t, actions, compact }: { t: Track | Rec; actions?: Re
               {[t.bpm ? Math.round(t.bpm) : null, t.key].filter(Boolean).join(" · ")}
             </Badge>
           ) : null}
+          <FileState t={t} />
           {t.owned ? (
             <Badge variant="outline" className="border-success/40 text-success">
               in library

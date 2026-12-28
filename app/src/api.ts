@@ -1,5 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 
+export type Download = {
+  status: "queued" | "running" | "done" | "failed";
+  progress: number;
+  message: string | null;
+  source: string | null;
+  error: string | null;
+};
+
 export type Track = {
   id: number;
   title: string;
@@ -18,7 +26,12 @@ export type Track = {
   analysed: boolean;
   origin?: string;
   pushed?: number;
+  quality?: "lossless" | "ok" | "low" | "unknown" | null;
+  bitrate?: number | null;
+  download?: Download | null;
 };
+
+export const isDownloading = (t: Track) => t.download?.status === "queued" || t.download?.status === "running";
 
 export type Rec = Track & {
   score: number;
@@ -85,7 +98,8 @@ export type Job = {
 
 export type Status = {
   library: { owned: number; analysed: number; missing: number; failed: number };
-  settings: { music_folders: string[]; use_rekordbox: boolean };
+  settings: { music_folders: string[]; use_rekordbox: boolean; download_folder: string; soulseek_open_port: boolean };
+  download_folder: string;
   secrets: Record<string, boolean>;
   sources: string[];
   jobs: Job[];

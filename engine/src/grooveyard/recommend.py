@@ -30,6 +30,7 @@ from .sources import Candidate, Seed, all_sources
 log = logging.getLogger(__name__)
 MAX_SEEDS = 8
 MAX_CANDIDATES = 160
+SEED_MEMORY = 6 * 86400  # earlier seeds rejoin a run while their source answers are still cached (7 days)
 DAY = 86400
 RETRY = "retry: "  # prefix of analysis errors that say nothing about the track, e.g. a network failure
 K_NEAREST = scoring.K_NEAREST
@@ -124,7 +125,7 @@ def analyse_track(track_id: int, need_tempo_key: bool = True) -> bool:
                 t["file_path"],
                 is_preview=False,
                 duration_s=(t["duration_ms"] or 0) / 1000 or None,
-                need_tempo_key=False,
+                need_tempo_key=not (t["bpm"] and t["key"]),
             )
             source = "file"
         else:
@@ -207,8 +208,37 @@ def analyse_library(progress=lambda f, m: None) -> dict:
     ]
     db.connect().executemany("DELETE FROM analysis WHERE track_id=?", retry)
     ids = [r["id"] for r in db.rows("SELECT id FROM tracks WHERE file_path IS NOT NULL ORDER BY id")]
-    ensure_analysis(ids, progress, "analysing library")
+    ensure_analysis(ids, lambda f, m: progress(f * 0.8, m), "analysing library")
+    _fill_tempo_key(lambda f, m: progress(0.8 + f * 0.2, m))
     return library_status()
+
+
+def _fill_tempo_key(progress=lambda f, m: None) -> int:
+    """Estimate tempo and key for owned files analysed earlier that have neither a tag nor an estimate."""
+    import os
+
+    todo = [
+        r
+        for r in db.rows(
+            "SELECT t.id, t.file_path, t.duration_ms FROM tracks t JOIN analysis a ON a.track_id=t.id"
+            " WHERE t.file_path IS NOT NULL AND a.embedding IS NOT NULL"
+            " AND ((t.bpm IS NULL AND a.bpm_est IS NULL) OR (t.key IS NULL AND a.key_est IS NULL)) ORDER BY t.id"
+        )
+        if os.path.exists(r["file_path"])
+    ]
+    for i, r in enumerate(todo):
+        if i % 5 == 0:
+            progress(i / len(todo), f"estimating tempo and key: {i}/{len(todo)}")
+        try:
+            est = audio.tempo_key(r["file_path"], (r["duration_ms"] or 0) / 1000 or None)
+        except Exception as e:  # noqa: BLE001  one unreadable file must not stop the rest
+            log.warning("tempo and key failed for %s: %s", r["file_path"], e)
+            continue
+        db.connect().execute(
+            "UPDATE analysis SET bpm_est=COALESCE(?, bpm_est), key_est=COALESCE(?, key_est) WHERE track_id=?",
+            (est["bpm_est"], est["key_est"], r["id"]),
+        )
+    return len(todo)
 
 
 def library_status() -> dict:
@@ -349,12 +379,12 @@ def profile(track_ids: list[int], *, crate_id: int | None = None) -> scoring.Cra
     )
 
 
-def colisten(votes: int) -> float:
+def colisten(votes: float) -> float:
     """0 for a track no source named, rising towards 1 the more often sources name it."""
     return scoring.colisten_score(votes)
 
 
-def library_fit(fit: float, votes: int) -> float:
+def library_fit(fit: float, votes: float) -> float:
     """Blend sound/crate fit with co-listening for an owned track."""
     return scoring.library_fit(fit, votes)
 
@@ -378,8 +408,12 @@ def score(
 
 
 # ---------- candidates ----------
-def pick_seeds(track_ids: list[int], n: int | None = None) -> list[Seed]:
-    """Spread seeds over the crate's dense clusters: PAM k-medoids on cosine embeddings."""
+def pick_seeds(track_ids: list[int], n: int | None = None, *, crate_id: int | None = None) -> list[Seed]:
+    """Spread seeds over the crate's dense clusters: PAM k-medoids on cosine embeddings.
+
+    With a `crate_id`, each run asks about tracks that earlier runs did not, and the recent earlier
+    seeds come after them, so their cached answers keep counting.
+    """
     if n is None:
         n = MAX_SEEDS
     if not track_ids:
@@ -395,8 +429,45 @@ def pick_seeds(track_ids: list[int], n: int | None = None) -> list[Seed]:
         ):
             meta[r["id"]] = r
     vecs = {t: f["vec"] for t, f in feats.items() if f.get("vec") is not None}
-    chosen = discovery.pick_medoid_seeds(unique_ids, vecs, n=n)
+    if crate_id is None:
+        chosen = discovery.pick_medoid_seeds(unique_ids, vecs, n=n)
+    else:
+        last_used = {
+            r["track_id"]: r["used_at"]
+            for r in db.rows("SELECT track_id, used_at FROM crate_seeds WHERE crate_id=?", (crate_id,))
+        }
+        chosen = discovery.pick_rotating_seeds(unique_ids, vecs, last_used, n)
+        recent = time.time() - SEED_MEMORY
+        chosen += [t for t in unique_ids if t not in chosen and last_used.get(t, 0) > recent]
     return [Seed(t, meta[t]["artist"], meta[t]["title"], meta[t]["spotify_uri"]) for t in chosen if t in meta]
+
+
+def _remember_seeds(crate_id: int, seeds: list[Seed]) -> None:
+    """Note newly asked seeds. A seed answered from cache keeps its date, so it expires with the cache."""
+    now = time.time()
+    with db.tx() as conn:
+        conn.executemany(
+            "INSERT INTO crate_seeds (crate_id, track_id, used_at) VALUES (?, ?, ?)"
+            " ON CONFLICT (crate_id, track_id) DO UPDATE SET used_at=excluded.used_at WHERE used_at<=?",
+            [(crate_id, s.track_id, now, now - SEED_MEMORY) for s in seeds],
+        )
+
+
+def _split_heard(groups: dict[str, list[Candidate]]) -> tuple[dict[str, list[Candidate]], dict[str, list[Candidate]]]:
+    """Candidates already analysed in an earlier run, and new ones. Only new ones cost a preview."""
+    heard: set[str] = set()
+    keys = list(groups)
+    for i in range(0, len(keys), 500):
+        chunk = keys[i : i + 500]
+        heard |= {
+            r["version_key"]
+            for r in db.rows(
+                "SELECT DISTINCT t.version_key FROM tracks t JOIN analysis a ON a.track_id=t.id"
+                f" WHERE (a.error IS NULL OR a.error NOT LIKE '{RETRY}%') AND t.version_key IN ({','.join('?' * len(chunk))})",
+                chunk,
+            )
+        }
+    return {k: v for k, v in groups.items() if k in heard}, {k: v for k, v in groups.items() if k not in heard}
 
 
 def gather(crate: dict, seeds: list[Seed], crate_level: bool, progress) -> tuple[dict[str, list[Candidate]], list[str]]:
@@ -449,8 +520,11 @@ def recommend(crate_id: int, seed_track_id: int = 0, progress=lambda f, m: None)
         s = db.one("SELECT id, artist, title, spotify_uri FROM tracks WHERE id=?", (seed_track_id,))
         seeds = [Seed(s["id"], s["artist"], s["title"], s["spotify_uri"])]
     else:
-        seeds = pick_seeds(crate_ids)
+        seeds = pick_seeds(crate_ids, crate_id=crate_id)
     groups, failed_sources = gather(crate, seeds, crate_level=not seed_track_id, progress=progress)
+    if groups and not seed_track_id:
+        _remember_seeds(crate_id, seeds)
+    vote_scale = scoring.vote_scale(len(seeds))
 
     excluded = set(crate_ids) | ({seed_track_id} if seed_track_id else set()) | {
         r["track_id"] for r in db.rows("SELECT track_id FROM decisions WHERE crate_id=?", (crate_id,))
@@ -476,9 +550,11 @@ def recommend(crate_id: int, seed_track_id: int = 0, progress=lambda f, m: None)
         elif tid not in excluded:
             named.setdefault(tid, set()).update(c.source for c in v)
             votes[tid] += len(v)
-    ranked_groups = discovery.select_candidates_with_quotas(
-        outside_groups, max_total=MAX_CANDIDATES, min_per_source=25
-    )
+    heard_groups, new_groups = _split_heard(outside_groups)
+    ranked_groups = [
+        *discovery.select_candidates_with_quotas(new_groups, max_total=MAX_CANDIDATES, min_per_source=25),
+        *heard_groups.items(),
+    ]
 
     progress(0.3, f"resolving {len(ranked_groups)} candidates")
     resolved: list[tuple[dict, set[str], float | None]] = []
@@ -583,7 +659,7 @@ def recommend(crate_id: int, seed_track_id: int = 0, progress=lambda f, m: None)
         top |= {j for j, r in enumerate(lib) if r["id"] in named}
         for j in top:
             r = lib[j]
-            n = votes.get(r["id"], 0)
+            n = votes.get(r["id"], 0) * vote_scale
             bpm, key, desc = lib_bpms[j], r["key"] or r["key_est"], lib_descs[j]
             if seed_track_id:
                 sc = scoring.score_mix_next(target, V[j], bpm, key, None, descriptors=desc)
@@ -674,6 +750,7 @@ def _cached_colisten_votes(seed_ids: list[int]) -> dict[int, dict[int, int]]:
             artist_title = f"{s['artist']}|{s['title']}".lower()
             key_to_seeds[f"ytm:radio:{artist_title}"].append(sid)
             key_to_seeds[f"lastfm:similar:{artist_title}"].append(sid)
+            key_to_seeds[f"listenbrainz:similar:{artist_title}"].append(sid)
     if not key_to_seeds:
         return {}
 
