@@ -19,6 +19,8 @@ dependencies = [
     "skey",
     "torch>=2.4",
     "torchaudio>=2.4",
+    "scikit-learn>=1.5",
+    "yt-dlp[default,deno]>=2026.12.12",
 ]
 
 [project.scripts]

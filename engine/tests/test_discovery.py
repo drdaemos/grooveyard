@@ -701,11 +701,19 @@ def test_recommend_uses_kmedoids_quotas_lazy_spotify_youtube_excerpt_and_cosine_
     # 5) Unpreviewable non-cosine candidate was dropped cleanly
     assert not any(r["title"] == "NoPreviewNoCosine" for r in recs)
 
-    # 6) Re-running recommend() reuses non-Spotify outside track rows instead of duplicating them
-    track_count_before = db.one("SELECT COUNT(*) n FROM tracks")["n"]
+    # 6) Each rerun listens to candidates the cap left out before, and never duplicates a track row
+    def outside_heard():
+        n = db.one("SELECT COUNT(*) n, COUNT(DISTINCT version_key) v FROM tracks WHERE file_path IS NULL")
+        assert n["n"] == n["v"]
+        return n["n"]
+
+    assert outside_heard() == 100
     recommend.recommend(cid)
-    track_count_after = db.one("SELECT COUNT(*) n FROM tracks")["n"]
-    assert track_count_after == track_count_before
+    assert outside_heard() == 200
+    recommend.recommend(cid)
+    assert outside_heard() == 211  # every candidate the sources named
+    recommend.recommend(cid)
+    assert outside_heard() == 211
 
 
 def test_analyse_track_falls_back_to_youtube_excerpt_when_deezer_errors(monkeypatch):
@@ -883,3 +891,53 @@ def test_api_track_audio_youtube_excerpt_fallback_and_playable_flag(monkeypatch)
 
     r_miss = client.get(f"/tracks/{tid_missing}/audio")
     assert r_miss.status_code == 404
+
+
+# ---------- seeds move between runs ----------
+def test_rotating_seeds_cover_the_crate_before_repeating():
+    rng = np.random.default_rng(3)
+    centres = np.eye(4, 32, dtype=np.float32)
+    vecs = {i: centres[i % 4] + 0.05 * rng.standard_normal(32).astype(np.float32) for i in range(20)}
+    ids = [*vecs, 100]  # 100 has no embedding
+    used: dict[int, float] = {}
+    runs = []
+    for run in range(6):
+        seeds = discovery.pick_rotating_seeds(ids, vecs, used, n=4)
+        runs.append(seeds)
+        used |= {t: float(run) for t in seeds}
+
+    assert runs[0] == discovery.pick_medoid_seeds(ids, vecs, 4)
+    assert all({t % 4 for t in r} == {0, 1, 2, 3} for r in runs[:5])  # every run spans the whole crate
+    assert len({t for r in runs[:5] for t in r}) == 20
+    assert runs[5][0] == 100 and set(runs[5][1:]) <= set(runs[0])  # then the leftover and the oldest
+
+
+def test_recommend_asks_about_new_tracks_and_keeps_recent_ones(monkeypatch):
+    from grooveyard import crates, db, recommend
+    from grooveyard.sources import Source
+
+    cid = crates.create("Big Crate")
+    for i, v in enumerate(_cluster_vecs(np.eye(1, 1280, dtype=np.float32)[0], 6, seed=5)):
+        _insert_owned_analysed(cid, f"Song {i}", f"Art{i}", v)
+    asked: list[list[int]] = []
+
+    class Fake(Source):
+        name = "fake"
+
+        def for_crate(self, crate, seeds):
+            asked.append([s.track_id for s in seeds])
+            return [Candidate("Someone", "Something", self.name)]
+
+    monkeypatch.setattr(recommend, "MAX_SEEDS", 2)
+    monkeypatch.setattr(recommend, "all_sources", lambda: [Fake()])
+    monkeypatch.setattr(recommend, "_deezer_preview", lambda *a, **kw: None)
+
+    recommend.recommend(cid)
+    recommend.recommend(cid)
+    assert len(asked[0]) == 2 and len(asked[1]) == 4
+    assert set(asked[1][:2]).isdisjoint(asked[0]) and set(asked[1][2:]) == set(asked[0])
+
+    # after the cached answers expire, old seeds no longer add requests to every run
+    db.connect().execute("UPDATE crate_seeds SET used_at=0")
+    recommend.recommend(cid)
+    assert len(asked[2]) == 2 and set(asked[2]).isdisjoint(asked[1])

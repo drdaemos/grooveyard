@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS track_files (
     quality_status TEXT NOT NULL DEFAULT 'unknown',
     is_primary INTEGER NOT NULL DEFAULT 1,
     added_at REAL NOT NULL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    tags_mtime REAL                    -- file time when the folder scan last read its tags
 );
 CREATE INDEX IF NOT EXISTS track_files_track ON track_files(track_id);
 
@@ -124,6 +125,13 @@ CREATE TABLE IF NOT EXISTS decisions (
     PRIMARY KEY (crate_id, track_id)
 );
 
+CREATE TABLE IF NOT EXISTS crate_seeds (   -- crate tracks the sources were asked about, and when
+    crate_id INTEGER NOT NULL REFERENCES crates(id) ON DELETE CASCADE,
+    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    used_at REAL NOT NULL,
+    PRIMARY KEY (crate_id, track_id)
+);
+
 CREATE TABLE IF NOT EXISTS cache (
     key TEXT PRIMARY KEY, value TEXT NOT NULL, fetched_at REAL NOT NULL
 );
@@ -134,6 +142,10 @@ TRACK_FIELDS = (
     "duration_ms", "bitrate", "file_path", "rekordbox_id", "spotify_uri", "youtube_id",
     "cosine_id", "deezer_id", "preview_url", "image_url",
 )
+
+# Raise when embeddings are computed differently, so stored ones are never compared with new ones.
+# 1: the model input is a power mel spectrogram
+EMBEDDING_VERSION = 1
 
 _local = threading.local()
 _init_lock = threading.Lock()
@@ -195,6 +207,9 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     analysis_cols = {r["name"] for r in conn.execute("PRAGMA table_info(analysis)").fetchall()}
     if "descriptors" not in analysis_cols:
         conn.execute("ALTER TABLE analysis ADD COLUMN descriptors TEXT")
+    file_cols = {r["name"] for r in conn.execute("PRAGMA table_info(track_files)").fetchall()}
+    if "tags_mtime" not in file_cols:
+        conn.execute("ALTER TABLE track_files ADD COLUMN tags_mtime REAL")
     conn.execute("CREATE INDEX IF NOT EXISTS tracks_composition_key ON tracks(composition_key)")
     conn.execute("CREATE INDEX IF NOT EXISTS tracks_version_key ON tracks(version_key)")
 
@@ -235,11 +250,21 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
             _elect_primary_file(row["id"], conn)
 
 
+def _drop_outdated_embeddings(conn: sqlite3.Connection) -> None:
+    """Forget embeddings made by an older version; the tracks count as not analysed. Tempo and key
+    estimates don't depend on the embedding and stay."""
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= EMBEDDING_VERSION:
+        return
+    conn.execute("UPDATE analysis SET embedding=NULL, emb_source=NULL, descriptors=NULL WHERE embedding IS NOT NULL")
+    conn.execute(f"PRAGMA user_version={EMBEDDING_VERSION}")
+
+
 def _init_database(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
     with tx(conn):
         _migrate_schema(conn)
+        _drop_outdated_embeddings(conn)
         # crates.spotify_uri predates crate_links
         conn.execute(
             "INSERT OR IGNORE INTO crate_links (crate_id, kind, ref, name)"

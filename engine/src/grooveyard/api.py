@@ -251,13 +251,13 @@ def start_recommend(cid: int, body: dict = Body(default={})):
 
 @app.get("/crates/{cid}/recommendations")
 def get_recommendations(cid: int, scope: str = "outside", seed: int = 0, limit: int = 100):
+    """Best suggestions first. Tracks added to the crate stay in the list until the next search."""
     recs = db.rows(
         TRACK_SQL.replace("SELECT ", "SELECT r.score, r.sound, r.tempo AS tempo_fit, r.key AS key_fit, r.agreement, r.crate_fit, r.sources, r.created_at, ", 1)
         + " JOIN recommendations r ON r.track_id=t.id"
-        " LEFT JOIN decisions d ON d.crate_id=r.crate_id AND d.track_id=r.track_id"
-        " LEFT JOIN crate_tracks ct ON ct.crate_id=r.crate_id AND ct.track_id=r.track_id"
-        " WHERE r.crate_id=? AND r.seed_id=? AND r.scope=? AND d.track_id IS NULL AND ct.track_id IS NULL"
-        " ORDER BY r.score DESC LIMIT ?",
+        " LEFT JOIN decisions d ON d.crate_id=r.crate_id AND d.track_id=r.track_id AND d.decision='reject'"
+        " WHERE r.crate_id=? AND r.seed_id=? AND r.scope=? AND d.track_id IS NULL"
+        " ORDER BY r.score DESC, r.track_id LIMIT ?",
         (cid, seed, scope, limit),
     )
     for r in recs:

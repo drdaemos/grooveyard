@@ -3,7 +3,8 @@
 Design notes:
 - Whole crates are NOT key-clustered (a DJ crate spans many keys across a set), so `score_crate_fit`
   deliberately omits Camelot key scoring (`key=None`) and uses a robust median/MAD-based tempo
-  distribution that resists single BPM outliers.
+  distribution that resists single BPM outliers. A crate that plays at several separate tempos is
+  scored against the nearest one.
 - Single-track Explore (`score_mix_next`) models harmonic & beatmatching mixability directly with
   smooth Camelot decay (`0.85 ** (d^2)`) and tight tempo matching (`sigma = 0.04`).
 - `fit_contrastive_model` learns per-crate boundaries against explicit rejections, sibling crates,
@@ -38,10 +39,13 @@ DESCRIPTOR_KEYS: tuple[str, ...] = (
 
 K_NEAREST = 3
 BPM_SPREAD_FLOOR = 6.0
+BPM_GROUP_GAP = 2 * BPM_SPREAD_FLOOR  # neighbouring tempos further apart than this are separate groups
+BPM_GROUP_MIN_SHARE = 0.15
 MIX_NEXT_BPM_SIGMA = 0.04
 
 COLISTEN_SHARE = 0.75  # tuned on the crate hold-out, research/evals/crate_signals.py
 COLISTEN_DECAY = 0.75
+COLISTEN_SEEDS = 8  # the tuning crates had about this many tracks to ask about
 
 NEG_WEIGHT_REJECTED = 3.0
 NEG_WEIGHT_SIBLING = 1.5
@@ -321,6 +325,7 @@ class CrateProfile:
     hi: float
     contrastive_model: ContrastiveModel | None = None
     descriptor_mask: np.ndarray | None = None  # bool[D]: keys actually observed in crate
+    bpm_groups: list[tuple[float, float]] | None = None  # (median, spread) per tempo the crate plays at
 
 
 def closeness(vecs: np.ndarray, others: np.ndarray, k_nearest: int = K_NEAREST) -> np.ndarray:
@@ -348,6 +353,32 @@ def _robust_bpm_stats(bpms: Sequence[float | None]) -> tuple[list[float], float 
     robust_sigma = mad_sigma if mad_sigma > 0 else iqr_sigma
     spread = max(BPM_SPREAD_FLOOR, robust_sigma)
     return clean, med, spread
+
+
+def _bpm_groups(bpms: Sequence[float | None]) -> list[tuple[float, float]]:
+    """(median, spread) for each separate tempo in a crate, e.g. 125 and 174 BPM.
+
+    Tempos split where a wide gap leaves them unconnected. A group needs two tracks and a share of the
+    crate, so a stray track does not open a tempo of its own. A crate without gaps stays one group.
+    """
+    clean, med, spread = _robust_bpm_stats(bpms)
+    if med is None or spread is None:
+        return []
+    clean.sort()
+    groups = [[clean[0]]]
+    for prev, b in zip(clean, clean[1:]):
+        if b - prev > BPM_GROUP_GAP:
+            groups.append([])
+        groups[-1].append(b)
+    need = max(2, math.ceil(BPM_GROUP_MIN_SHARE * len(clean)))
+    kept = [g for g in groups if len(g) >= need]
+    if len(groups) == 1 or not kept:
+        return [(med, spread)]
+    out = []
+    for g in kept:
+        _, g_med, g_spread = _robust_bpm_stats(g)
+        out.append((g_med, g_spread))
+    return out
 
 
 def _parse_profile_descriptors(
@@ -407,7 +438,7 @@ def build_profile(
         raw = closeness(V, library_sample)
         lo, hi = float(np.percentile(raw, 50)), float(np.percentile(raw, 99.5))
     else:
-        lo, hi = 0.75, 0.95
+        lo, hi = 0.38, 0.80  # the same percentiles over 60 previews in 10 styles
     hi = max(hi, lo + 0.02)
 
     desc_mat, desc_mask = _parse_profile_descriptors(descriptors)
@@ -422,6 +453,7 @@ def build_profile(
         hi=hi,
         contrastive_model=contrastive_model,
         descriptor_mask=desc_mask,
+        bpm_groups=_bpm_groups(bpms),
     )
 
 
@@ -452,9 +484,9 @@ def _crate_tempo_score(profile: CrateProfile, bpm: float | None) -> float | None
         return None
     if profile.bpm_median is None or profile.bpm_spread is None:
         return None
-    b = float(bpm)
-    diff = min(abs(b * f - profile.bpm_median) for f in (1.0, 0.5, 2.0))
-    return math.exp(-0.5 * (diff / profile.bpm_spread) ** 2)
+    groups = profile.bpm_groups or [(profile.bpm_median, profile.bpm_spread)]
+    z = min(abs(float(bpm) * f - med) / spread for med, spread in groups for f in (1.0, 0.5, 2.0))
+    return math.exp(-0.5 * z**2)
 
 
 def _contrastive_score(
@@ -638,13 +670,18 @@ def _score_crate_batch(
 
 
 # ---------- co-listening & evaluation ----------
-def colisten_score(votes: int) -> float:
+def vote_scale(n_seeds: int) -> float:
+    """Bring votes gathered from more seeds back to the scale the co-listening weights were tuned on."""
+    return min(1.0, COLISTEN_SEEDS / max(int(n_seeds), 1))
+
+
+def colisten_score(votes: float) -> float:
     """0 for a track no source named, rising smoothly towards 1 with more co-listening votes."""
-    n = max(0, int(votes))
+    n = max(0.0, float(votes))
     return float(1.0 - COLISTEN_DECAY**n)
 
 
-def library_fit(fit: float, votes: int, *, colisten_share: float = COLISTEN_SHARE) -> float:
+def library_fit(fit: float, votes: float, *, colisten_share: float = COLISTEN_SHARE) -> float:
     """Blend crate/sound fit with co-listening votes for an owned library track."""
     return float((1.0 - colisten_share) * fit + colisten_share * colisten_score(votes))
 
@@ -652,18 +689,21 @@ def library_fit(fit: float, votes: int, *, colisten_share: float = COLISTEN_SHAR
 def _round_votes(
     colisten_votes: Mapping[int, int] | Mapping[int, Mapping[int, int]] | None,
     train_ids: Sequence[int],
-) -> dict[int, int]:
+) -> dict[int, float]:
     if not colisten_votes:
         return {}
     first_val = next(iter(colisten_votes.values()))
     if isinstance(first_val, Mapping):
-        totals: dict[int, int] = {}
+        totals: dict[int, float] = {}
+        n_seeds = 0
         for sid in train_ids:
             sub = colisten_votes.get(sid)
             if isinstance(sub, Mapping):
+                n_seeds += 1
                 for cid, cnt in sub.items():
                     totals[int(cid)] = totals.get(int(cid), 0) + int(cnt)
-        return totals
+        scale = vote_scale(n_seeds)
+        return {cid: cnt * scale for cid, cnt in totals.items()}
     return {int(tid): int(cnt) for tid, cnt in colisten_votes.items()}  # type: ignore[arg-type]
 
 

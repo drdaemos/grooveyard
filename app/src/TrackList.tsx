@@ -49,7 +49,8 @@ export function Cover({ src, className }: { src: string | null; className?: stri
   );
 }
 
-export function TrackRow({ t, actions, compact }: { t: Track | Rec; actions?: ReactNode; compact?: boolean }) {
+/** `added` marks a suggestion that is in the crate now; it stays draggable to other crates. */
+export function TrackRow({ t, actions, compact, added }: { t: Track | Rec; actions?: ReactNode; compact?: boolean; added?: boolean }) {
   const { current, playing, toggle } = usePlayer();
   const isCurrent = current?.id === t.id;
   const rec = "score" in t ? (t as Rec) : null;
@@ -77,7 +78,14 @@ export function TrackRow({ t, actions, compact }: { t: Track | Rec; actions?: Re
       <Cover src={t.image_url} />
       <div className="min-w-0">
         <div className="truncate text-sm">{t.title}</div>
-        <div className="truncate text-xs text-muted-foreground">{t.artist}</div>
+        <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+          <span className="truncate">{t.artist}</span>
+          {added && (
+            <Badge variant="outline" className="h-4 shrink-0 border-success/40 px-1.5 text-success">
+              added
+            </Badge>
+          )}
+        </div>
       </div>
       {!compact && (
         <div className="hidden justify-end gap-1 @3xl:flex">
