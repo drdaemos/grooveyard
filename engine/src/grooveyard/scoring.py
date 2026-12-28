@@ -438,7 +438,7 @@ def build_profile(
         raw = closeness(V, library_sample)
         lo, hi = float(np.percentile(raw, 50)), float(np.percentile(raw, 99.5))
     else:
-        lo, hi = 0.75, 0.95
+        lo, hi = 0.38, 0.80  # the same percentiles over 60 previews in 10 styles
     hi = max(hi, lo + 0.02)
 
     desc_mat, desc_mask = _parse_profile_descriptors(descriptors)

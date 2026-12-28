@@ -99,7 +99,7 @@ def embed(y16k: np.ndarray) -> np.ndarray | None:
     import librosa
 
     mel = librosa.feature.melspectrogram(
-        y=y16k, sr=16000, n_fft=512, hop_length=256, n_mels=96, power=1.0, fmin=0, fmax=8000, center=False
+        y=y16k, sr=16000, n_fft=512, hop_length=256, n_mels=96, power=2.0, fmin=0, fmax=8000, center=False
     )
     mel = np.log10(1 + 10000 * mel).T.astype(np.float32)
     k = mel.shape[0] // 128
