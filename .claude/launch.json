@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "grooveyard-ui",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["--prefix", "app", "run", "dev"],
+      "port": 1420,
+      "env": { "VITE_ENGINE_URL": "http://127.0.0.1:8765", "VITE_ENGINE_TOKEN": "devtoken" }
+    }
+  ]
+}

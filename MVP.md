@@ -1,0 +1,65 @@
+# MVP
+
+## Goal
+
+Prove the core loop on real crates: a Spotify playlist is mapped to a crate, the app recommends tracks
+that fit it, and the owner previews, explores and keeps them.
+
+## In scope
+
+- Link playlists to crates: the owner logs in to Spotify in the app and picks from their Spotify
+  playlists, rekordbox playlists and Serato crates. Syncing pulls them all in. rekordbox and Serato
+  are read-only until DJ-app sync.
+- Read the library from rekordbox and the music folders, and match crate tracks to local files.
+- Recommend for a crate from outside the library (Spotify radio, YouTube Music radio,
+  cosine.club, Last.fm) and from inside it. Merge duplicates. Owned tracks the sources name are
+  library suggestions; sound fills in the rest.
+- Rank by fit: crate-level fit uses sound, acoustic/mood descriptors, contrastive keep/reject and
+  sibling-crate feedback, crate tempo distribution, and source agreement (no crate-level key
+  penalty). Single-track Explore ranks by mix-next compatibility (sound, smooth Camelot key, tight
+  tempo).
+- Preview any recommendation and explore from it. Owned full tracks show on-demand, cached internal
+  phrasing sections on the player waveform.
+- Keep or reject. Rejects are remembered. Kept outside tracks go to the linked Spotify playlist,
+  and kept library tracks go into the crate.
+- Desktop app.
+
+## Next, in order
+
+1. Streaming to disk.
+2. Two-way DJ-app sync: writing crates back to Serato and rekordbox.
+3. Suggest crates for a library track.
+4. More sources: tracklists, Reddit.
+5. Cross-streaming sync.
+
+## Done when
+
+- On three of the owner's crates, the owner finds the top recommendations worth digging.
+- With a fifth of a crate's tracks held out, most of them rank among the top library suggestions.
+  This check runs before the owner's review.
+
+## Experiments alongside
+
+| Experiment | Unblocks |
+|---|---|
+| SpotAPI adds and removes playlist tracks with the owner's login | MVP keep |
+| rekordbox opens a database with app-written playlists and metadata | DJ-app sync |
+| Serato reads crates and tags written by the app | DJ-app sync |
+| Soulseek finds the right version at 320 kbps or better for crate tracks | Streaming to disk |
+| YouTube Music Premium gives 256 kbps through current yt-dlp | Streaming to disk |
+| Tracklists and Reddit: coverage and relevance per crate | More sources |
+
+## Build notes
+
+- Tauri 2 shell with a React + TypeScript UI. The engine is Python, because every evaluated tool
+  is Python. It runs as a Tauri sidecar with a local HTTP API, from a uv-managed environment
+  until packaging is needed.
+- SQLite store with version-aware identity (`composition_key`, `version_key`, `mix_kind`),
+  multi-copy `track_files` for quality upgrades, and explicit sync baselines (`crate_removals`,
+  `crate_link_baseline`, `track_sync_baseline`, `sync_conflicts`) separate from taste `decisions`.
+- Sound, descriptor, tempo, key and phrasing analysis: Discogs-EffNet + acoustic descriptors (and
+  optional Essentia ONNX heads), deeprhythm, S-KEY, and fast CPU DSP phrasing cached on demand.
+- Discovery uses PAM k-medoids seeds, per-source candidate quotas, YouTube audio excerpt /
+  cosine.club fallbacks for unpreviewed tracks, and lazy Spotify URI resolution on keep/push.
+- Each source sits behind one interface and can fail without breaking the others.
+- Cache everything fetched. Sources are slow, rate-limited and sometimes down.

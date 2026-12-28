@@ -1,0 +1,308 @@
+"""Local HTTP API for the desktop app. Bound to 127.0.0.1; requests carry the app's token."""
+from __future__ import annotations
+
+import json
+import logging
+import mimetypes
+import os
+import secrets
+from contextlib import asynccontextmanager
+
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+
+from . import audio, config, crates, db, discovery, djapps, jobs, library, phrasing, recommend, spotify
+
+log = logging.getLogger(__name__)
+TOKEN = os.environ.get("GROOVEYARD_TOKEN") or ""
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    db.connect()  # run schema & migrations once before accepting concurrent UI requests
+    spotify.warm_playlists()  # so the playlist picker opens instantly
+    yield
+
+
+app = FastAPI(title="Grooveyard engine", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def auth(request: Request, call_next):
+    if TOKEN and request.method != "OPTIONS" and request.url.path != "/health":
+        given = request.headers.get("x-grooveyard-token") or request.query_params.get("token") or ""
+        if not secrets.compare_digest(given, TOKEN):
+            return JSONResponse({"detail": "bad token"}, status_code=401)
+    try:
+        return await call_next(request)
+    except Exception as e:  # noqa: BLE001  keep 500s inside CORSMiddleware so the UI sees real errors
+        log.exception("Unhandled error on %s %s", request.method, request.url.path)
+        return JSONResponse({"detail": f"{type(e).__name__}: {e}"}, status_code=500)
+
+
+# Added AFTER `auth` so CORSMiddleware is outermost and attaches CORS headers to 401/500 responses too.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost", "http://localhost:1420"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.exception_handler(ValueError)
+async def value_error(_: Request, e: ValueError):
+    return JSONResponse({"detail": str(e)}, status_code=400)
+
+
+@app.exception_handler(spotify.SpotifyError)
+async def spotify_error(_: Request, e: spotify.SpotifyError):
+    return JSONResponse({"detail": str(e)}, status_code=409)
+
+
+TRACK_SQL = """
+SELECT t.id, t.title, t.artist, t.album, t.genre, t.year, t.duration_ms, t.spotify_uri, t.youtube_id,
+       t.image_url, t.file_path IS NOT NULL AS owned,
+       COALESCE(t.bpm, a.bpm_est) AS bpm, COALESCE(t.key, a.key_est) AS key,
+       (t.file_path IS NOT NULL OR t.preview_url IS NOT NULL OR t.spotify_uri IS NOT NULL OR t.youtube_id IS NOT NULL) AS playable,
+       a.embedding IS NOT NULL AS analysed
+FROM tracks t LEFT JOIN analysis a ON a.track_id = t.id
+"""
+
+
+def _track(r: dict) -> dict:
+    r = dict(r)
+    r["owned"] = bool(r["owned"])
+    r["playable"] = bool(r["playable"])
+    r["analysed"] = bool(r.get("analysed"))
+    return r
+
+
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+
+@app.get("/status")
+def status():
+    s = config.Settings.load()
+    return {
+        "library": recommend.library_status(),
+        "settings": {"music_folders": s.music_folders, "use_rekordbox": s.use_rekordbox},
+        "secrets": config.secret_status(),
+        "sources": [src.name for src in __import__("grooveyard.sources", fromlist=["all_sources"]).all_sources()],
+        "jobs": jobs.active(),
+    }
+
+
+@app.put("/settings")
+def put_settings(body: dict = Body(...)):
+    s = config.Settings.load()
+    if "music_folders" in body:
+        s.music_folders = [f for f in body["music_folders"] if f]
+    if "use_rekordbox" in body:
+        s.use_rekordbox = bool(body["use_rekordbox"])
+    s.save()
+    return {"ok": True}
+
+
+@app.put("/secrets/{name}")
+def put_secret(name: str, body: dict = Body(...)):
+    config.set_secret(name, (body.get("value") or "").strip() or None)
+    if name == "SPOTIFY_COOKIE":
+        spotify.warm_playlists()
+    return config.secret_status()
+
+
+@app.get("/spotify/me")
+def spotify_me():
+    return spotify.verify_login()
+
+
+@app.post("/library/import")
+def library_import():
+    return jobs.start("library-import", library.import_library, key="library-import")
+
+
+@app.post("/library/analyse")
+def library_analyse():
+    return jobs.start("library-analyse", recommend.analyse_library, key="library-analyse")
+
+
+@app.get("/library/search")
+def library_search(q: str = "", limit: int = 50):
+    like = f"%{q.strip()}%"
+    return [_track(r) for r in db.rows(
+        TRACK_SQL + " WHERE t.file_path IS NOT NULL AND (t.title LIKE ? OR t.artist LIKE ?) ORDER BY t.artist, t.title LIMIT ?",
+        (like, like, limit),
+    )]
+
+
+@app.get("/jobs")
+def list_jobs():
+    return jobs.active()
+
+
+@app.get("/jobs/{jid}")
+def get_job(jid: int):
+    j = jobs.get(jid)
+    if not j:
+        raise HTTPException(404, "no such job")
+    return j
+
+
+@app.get("/crates")
+def list_crates():
+    return db.rows(
+        "SELECT c.*, COUNT(ct.track_id) AS tracks, SUM(t.file_path IS NOT NULL) AS owned,"
+        " (SELECT GROUP_CONCAT(DISTINCT l.kind) FROM crate_links l WHERE l.crate_id=c.id) AS sources"
+        " FROM crates c LEFT JOIN crate_tracks ct ON ct.crate_id=c.id LEFT JOIN tracks t ON t.id=ct.track_id"
+        " GROUP BY c.id ORDER BY c.name COLLATE NOCASE"
+    )
+
+
+@app.get("/sources/{kind}/playlists")
+def source_playlists(kind: str, refresh: bool = False):
+    """Playlists that can be linked to a crate. Spotify's come from cache; `refresh` reloads them."""
+    if kind == "spotify":
+        return [{"ref": p["uri"], "name": p["name"], "folder": p["folder"]} for p in spotify.playlists(refresh)]
+    if kind == "rekordbox":
+        return djapps.rekordbox_playlists()
+    if kind == "serato":
+        return djapps.serato_crates()
+    raise HTTPException(404, "unknown source")
+
+
+def _sync_job(cid: int):
+    return jobs.start("crate-sync", crates.sync, cid, key=f"sync:{cid}")
+
+
+@app.post("/crates")
+def create_crate(body: dict = Body(...)):
+    """Body: name, and optionally links: [{kind, ref, name}]. Linked crates sync right away."""
+    cid = crates.create(body.get("name") or "", body.get("links") or [])
+    crate = db.one("SELECT * FROM crates WHERE id=?", (cid,))
+    return {"crate": crate, "job": _sync_job(cid) if body.get("links") else None}
+
+
+@app.patch("/crates/{cid}")
+def update_crate(cid: int, body: dict = Body(...)):
+    if "name" in body:
+        crates.rename(cid, body["name"])
+    return db.one("SELECT * FROM crates WHERE id=?", (cid,))
+
+
+@app.post("/crates/{cid}/links")
+def add_link(cid: int, body: dict = Body(...)):
+    crates.add_link(cid, body["kind"], body["ref"], body.get("name"))
+    return {"links": crates.links(cid), "job": _sync_job(cid)}
+
+
+@app.delete("/crates/{cid}/links/{link_id}")
+def remove_link(cid: int, link_id: int):
+    crates.remove_link(cid, link_id)
+    return {"links": crates.links(cid)}
+
+
+@app.delete("/crates/{cid}")
+def delete_crate(cid: int):
+    crates.delete(cid)
+    return {"ok": True}
+
+
+@app.post("/crates/{cid}/sync")
+def sync_crate(cid: int):
+    return _sync_job(cid)
+
+
+@app.get("/crates/{cid}")
+def get_crate(cid: int):
+    crate = db.one("SELECT * FROM crates WHERE id=?", (cid,))
+    if not crate:
+        raise HTTPException(404, "no such crate")
+    tracks = db.rows(
+        TRACK_SQL.replace("SELECT ", "SELECT ct.origin, ct.pushed, ct.position, ", 1)
+        + " JOIN crate_tracks ct ON ct.track_id=t.id WHERE ct.crate_id=? ORDER BY ct.position IS NULL, ct.position, ct.added_at",
+        (cid,),
+    )
+    return {"crate": crate, "links": crates.links(cid), "tracks": [_track(t) for t in tracks]}
+
+
+@app.post("/crates/{cid}/tracks")
+def add_crate_track(cid: int, body: dict = Body(...)):
+    crates.add_track(cid, int(body["track_id"]))
+    return {"ok": True}
+
+
+@app.delete("/crates/{cid}/tracks/{tid}")
+def remove_crate_track(cid: int, tid: int):
+    return crates.remove_track(cid, tid)
+
+
+@app.post("/crates/{cid}/recommend")
+def start_recommend(cid: int, body: dict = Body(default={})):
+    seed = int(body.get("seed_track_id") or 0)
+    return jobs.start("recommend", recommend.recommend, cid, seed, key=f"recommend:{cid}:{seed}")
+
+
+@app.get("/crates/{cid}/recommendations")
+def get_recommendations(cid: int, scope: str = "outside", seed: int = 0, limit: int = 100):
+    recs = db.rows(
+        TRACK_SQL.replace("SELECT ", "SELECT r.score, r.sound, r.tempo AS tempo_fit, r.key AS key_fit, r.agreement, r.crate_fit, r.sources, r.created_at, ", 1)
+        + " JOIN recommendations r ON r.track_id=t.id"
+        " LEFT JOIN decisions d ON d.crate_id=r.crate_id AND d.track_id=r.track_id"
+        " LEFT JOIN crate_tracks ct ON ct.crate_id=r.crate_id AND ct.track_id=r.track_id"
+        " WHERE r.crate_id=? AND r.seed_id=? AND r.scope=? AND d.track_id IS NULL AND ct.track_id IS NULL"
+        " ORDER BY r.score DESC LIMIT ?",
+        (cid, seed, scope, limit),
+    )
+    for r in recs:
+        r["sources"] = json.loads(r["sources"])
+    return [_track(r) for r in recs]
+
+
+@app.post("/crates/{cid}/decisions")
+def decide(cid: int, body: dict = Body(...)):
+    return crates.decide(cid, int(body["track_id"]), body["decision"])
+
+
+@app.get("/crates/{cid}/holdout")
+def holdout(cid: int):
+    return recommend.holdout(cid)
+
+
+_AUDIO_MIME = {".m4a": "audio/mp4", ".webm": "audio/webm", ".opus": "audio/ogg", ".ogg": "audio/ogg"}
+
+
+@app.get("/tracks/{tid}/audio")
+def track_audio(tid: int):
+    t = db.one("SELECT * FROM tracks WHERE id=?", (tid,))
+    if not t:
+        raise HTTPException(404, "no such track")
+    if t["file_path"] and os.path.exists(t["file_path"]):
+        path = t["file_path"]
+    else:
+        path = None
+        try:
+            url = recommend.preview_for(t)
+            if url:
+                path = str(audio.preview_file(url))
+        except Exception:  # noqa: BLE001
+            if not t["youtube_id"]:
+                raise
+        if not path and t["youtube_id"]:
+            excerpt = discovery.youtube_preview_excerpt(t["youtube_id"], config.cache_dir("previews"))
+            if excerpt:
+                path = str(excerpt)
+        if not path:
+            raise HTTPException(404, "no preview for this track")
+    ext = os.path.splitext(path)[1].lower()
+    return FileResponse(path, media_type=_AUDIO_MIME.get(ext) or mimetypes.guess_type(path)[0] or "audio/mpeg")
+
+
+@app.get("/tracks/{tid}/phrasing")
+def track_phrasing(tid: int):
+    try:
+        return phrasing.get_or_analyse(tid)
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e

@@ -1,0 +1,147 @@
+{
+  // Run and Debug (F5) entries for Grooveyard.
+  // Engine entries run under the debugger with engine/.venv, so breakpoints in engine/src work.
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "App",
+      "presentation": { "group": "1-app", "order": 1 },
+      "type": "node-terminal",
+      "request": "launch",
+      "cwd": "${workspaceFolder}/app",
+      "command": "npm run tauri dev"
+    },
+    {
+      "name": "UI in browser (vite)",
+      "presentation": { "group": "1-app", "order": 2 },
+      "type": "node-terminal",
+      "request": "launch",
+      "cwd": "${workspaceFolder}/app",
+      "command": "npm run dev"
+    },
+    {
+      "name": "Engine: serve :8765",
+      "presentation": { "group": "2-engine", "order": 1 },
+      "type": "debugpy",
+      "request": "launch",
+      "module": "grooveyard.cli",
+      "args": ["serve", "--port", "8765"],
+      "cwd": "${workspaceFolder}/engine",
+      "python": "${workspaceFolder}/engine/.venv/Scripts/python.exe",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Engine: import library",
+      "presentation": { "group": "2-engine", "order": 2 },
+      "type": "debugpy",
+      "request": "launch",
+      "module": "grooveyard.cli",
+      "args": ["import-library"],
+      "cwd": "${workspaceFolder}/engine",
+      "python": "${workspaceFolder}/engine/.venv/Scripts/python.exe",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Engine: analyse library",
+      "presentation": { "group": "2-engine", "order": 3 },
+      "type": "debugpy",
+      "request": "launch",
+      "module": "grooveyard.cli",
+      "args": ["analyse-library"],
+      "cwd": "${workspaceFolder}/engine",
+      "python": "${workspaceFolder}/engine/.venv/Scripts/python.exe",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Engine: sync crate",
+      "presentation": { "group": "2-engine", "order": 4 },
+      "type": "debugpy",
+      "request": "launch",
+      "module": "grooveyard.cli",
+      "args": ["sync", "${input:crateId}"],
+      "cwd": "${workspaceFolder}/engine",
+      "python": "${workspaceFolder}/engine/.venv/Scripts/python.exe",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Engine: recommend for crate",
+      "presentation": { "group": "2-engine", "order": 5 },
+      "type": "debugpy",
+      "request": "launch",
+      "module": "grooveyard.cli",
+      "args": ["recommend", "${input:crateId}", "--seed", "${input:seedId}"],
+      "cwd": "${workspaceFolder}/engine",
+      "python": "${workspaceFolder}/engine/.venv/Scripts/python.exe",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Engine: holdout for crate",
+      "presentation": { "group": "2-engine", "order": 6 },
+      "type": "debugpy",
+      "request": "launch",
+      "module": "grooveyard.cli",
+      "args": ["holdout", "${input:crateId}"],
+      "cwd": "${workspaceFolder}/engine",
+      "python": "${workspaceFolder}/engine/.venv/Scripts/python.exe",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Engine: tests",
+      "presentation": { "group": "3-tests", "order": 1 },
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pytest",
+      "args": ["-q"],
+      "cwd": "${workspaceFolder}/engine",
+      "python": "${workspaceFolder}/engine/.venv/Scripts/python.exe",
+      "console": "integratedTerminal",
+      "justMyCode": false
+    },
+    {
+      "name": "Engine: tests in current file",
+      "presentation": { "group": "3-tests", "order": 2 },
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pytest",
+      "args": ["-q", "${file}"],
+      "cwd": "${workspaceFolder}/engine",
+      "python": "${workspaceFolder}/engine/.venv/Scripts/python.exe",
+      "console": "integratedTerminal",
+      "justMyCode": false
+    },
+    {
+      "name": "Python: current file (engine venv)",
+      "presentation": { "group": "4-misc", "order": 1 },
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${file}",
+      "cwd": "${fileDirname}",
+      "python": "${workspaceFolder}/engine/.venv/Scripts/python.exe",
+      "console": "integratedTerminal"
+    }
+  ],
+  "compounds": [
+    {
+      // The UI talks to a tokenless engine on 8765, so it runs in any browser at localhost:1420.
+      "name": "Engine + UI in browser",
+      "presentation": { "group": "1-app", "order": 3 },
+      "configurations": ["Engine: serve :8765", "UI in browser (vite)"],
+      "stopAll": true
+    }
+  ],
+  "inputs": [
+    {
+      "id": "crateId",
+      "type": "promptString",
+      "description": "Crate id (1 Throwback, 3 Party Peak, 4 Dance / Pop, 5 Chill / Pop at time of writing)",
+      "default": "3"
+    },
+    {
+      "id": "seedId",
+      "type": "promptString",
+      "description": "Track id to explore, or 0 for the whole crate",
+      "default": "0"
+    }
+  ]
+}
