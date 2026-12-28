@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS track_files (
     quality_status TEXT NOT NULL DEFAULT 'unknown',
     is_primary INTEGER NOT NULL DEFAULT 1,
     added_at REAL NOT NULL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    tags_mtime REAL                    -- file time when the folder scan last read its tags
 );
 CREATE INDEX IF NOT EXISTS track_files_track ON track_files(track_id);
 
@@ -121,6 +122,13 @@ CREATE TABLE IF NOT EXISTS decisions (
     track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
     decision TEXT NOT NULL,            -- keep | reject
     decided_at REAL NOT NULL,
+    PRIMARY KEY (crate_id, track_id)
+);
+
+CREATE TABLE IF NOT EXISTS crate_seeds (   -- crate tracks the sources were asked about, and when
+    crate_id INTEGER NOT NULL REFERENCES crates(id) ON DELETE CASCADE,
+    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    used_at REAL NOT NULL,
     PRIMARY KEY (crate_id, track_id)
 );
 
@@ -195,6 +203,9 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     analysis_cols = {r["name"] for r in conn.execute("PRAGMA table_info(analysis)").fetchall()}
     if "descriptors" not in analysis_cols:
         conn.execute("ALTER TABLE analysis ADD COLUMN descriptors TEXT")
+    file_cols = {r["name"] for r in conn.execute("PRAGMA table_info(track_files)").fetchall()}
+    if "tags_mtime" not in file_cols:
+        conn.execute("ALTER TABLE track_files ADD COLUMN tags_mtime REAL")
     conn.execute("CREATE INDEX IF NOT EXISTS tracks_composition_key ON tracks(composition_key)")
     conn.execute("CREATE INDEX IF NOT EXISTS tracks_version_key ON tracks(version_key)")
 

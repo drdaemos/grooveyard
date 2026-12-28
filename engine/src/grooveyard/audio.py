@@ -330,6 +330,12 @@ def classify_heads(embedding: np.ndarray | None, *, download: bool = False) -> d
     return out
 
 
+def tempo_key(path: str | Path, duration_s: float | None = None) -> dict:
+    """Tempo and key of a local file, from 60 s in the middle."""
+    y22 = load(path, 22050, duration=60, middle_of=duration_s)
+    return {"bpm_est": tempo(y22, 22050), "key_est": key(y22, 22050)}
+
+
 def analyse(path: str | Path, *, is_preview: bool, duration_s: float | None = None, need_tempo_key: bool = True) -> dict:
     """Embedding, descriptors, plus tempo and key when asked. Local files use 60 s from the middle."""
     if is_preview:

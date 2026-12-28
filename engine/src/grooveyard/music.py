@@ -255,11 +255,12 @@ def version_key(artist: str | None, title: str | None) -> str:
 
 
 def same_song(artist_a: str | None, title_a: str | None, artist_b: str | None, title_b: str | None) -> bool:
+    """Same base title and a shared artist. A missing artist never matches: titles alone are too common."""
     bt_a, bt_b = base_title(title_a), base_title(title_b)
     if bt_a != bt_b or not bt_a:
         return False
     a, b = set(artists_of(artist_a)), set(artists_of(artist_b))
-    return bool(a & b) or not a or not b
+    return bool(a & b)
 
 
 def same_version(artist_a: str | None, title_a: str | None, artist_b: str | None, title_b: str | None) -> bool:
@@ -268,7 +269,7 @@ def same_version(artist_a: str | None, title_a: str | None, artist_b: str | None
     if bt_a != bt_b or not bt_a or vtag_a != vtag_b:
         return False
     a, b = set(artists_of(artist_a)), set(artists_of(artist_b))
-    return bool(a & b) or not a or not b
+    return bool(a & b)
 
 
 # ---------- keys ----------

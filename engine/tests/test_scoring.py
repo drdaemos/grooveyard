@@ -443,3 +443,24 @@ def test_evaluate_holdout_pure_and_with_colisten_votes():
         for i in range(len(probe_ids))
     ]
     assert np.allclose(batch_scores, single_scores, atol=1e-6)
+
+
+def test_mixed_tempo_crate_scores_each_of_its_tempos():
+    base = _rvec(2)
+    bpms = [124.0, 125.0, 125.0, 126.0, 173.0, 174.0, 174.0]
+    vecs = np.stack([_unit(base + 0.2 * _rvec(20 + i)) for i in range(len(bpms))])
+    prof = scoring.build_profile(vecs, bpms, [])
+    cand = _unit(base + 0.2 * _rvec(99))
+
+    def tempo(bpm):
+        return scoring.score_crate_fit(prof, cand, bpm, None)["tempo"]
+
+    assert tempo(125.0) > 0.95 and tempo(174.0) > 0.95 and tempo(87.0) > 0.95
+    assert tempo(150.0) < 0.01  # between the two tempos fits neither
+
+
+def test_votes_from_many_seeds_stay_on_the_tuned_scale():
+    assert scoring.vote_scale(3) == 1.0 and scoring.vote_scale(8) == 1.0
+    assert scoring.vote_scale(32) == 0.25
+    per_seed = {s: {99: 1} for s in range(32)}
+    assert scoring._round_votes(per_seed, range(32)) == {99: 8.0}
