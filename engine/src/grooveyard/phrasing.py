@@ -432,9 +432,7 @@ def get_or_analyse(track_id: int, *, force: bool = False) -> dict[str, Any]:
     else:
         path = None
         try:
-            url = recommend.preview_for(t)
-            if url:
-                path = audio.preview_file(url)
+            path = recommend.fetch_preview(t)
         except Exception as exc:  # noqa: BLE001
             log.debug("preview lookup failed for track %s: %s", track_id, exc)
         if not path and t["youtube_id"]:

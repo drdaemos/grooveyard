@@ -50,6 +50,12 @@ function Decide({ onKeep, onReject, onExplore }: { onKeep: () => void; onReject:
   );
 }
 
+/** What a finished recommend run has to say about sources that did not answer. */
+function failedSources(j: Job): string | null {
+  const failed = (j.result as { failed_sources?: string[] } | null)?.failed_sources ?? [];
+  return failed.length ? `No answer from ${failed.join(", ")}; suggestions come from the other sources.` : null;
+}
+
 function Explore({ crateId, trail, setTrail, onKept }: { crateId: number; trail: Track[]; setTrail: (t: Track[]) => void; onKept: () => void }) {
   const seed = trail[trail.length - 1];
   const [scope, setScope] = useState<Scope>("outside");
@@ -61,7 +67,7 @@ function Explore({ crateId, trail, setTrail, onKept }: { crateId: number; trail:
     setError(null);
     try {
       const j = await api<Job>(`/crates/${crateId}/recommend`, { method: "POST", json: { seed_track_id: seed.id } });
-      await waitForJob(j, setJob);
+      setError(failedSources(await waitForJob(j, setJob)));
       await load();
     } catch (e) {
       setError(String(e));
@@ -219,7 +225,7 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
   const track = async (j: Job) => {
     setError(null);
     try {
-      await waitForJob(j, setJob);
+      setError(failedSources(await waitForJob(j, setJob)));
     } catch (e) {
       setError(String(e));
     }

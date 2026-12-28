@@ -63,7 +63,9 @@ def _model_path() -> Path:
     path = config.cache_dir("models") / "discogs-effnet-bsdynamic-1.onnx"
     if not path.exists():
         log.info("downloading %s", EFFNET_URL)
-        data = _http.get(EFFNET_URL, timeout=120).content
+        r = _http.get(EFFNET_URL, timeout=120)
+        r.raise_for_status()
+        data = r.content
         digest = hashlib.sha256(data).hexdigest()
         if not (digest.startswith(EFFNET_SHA[0]) and digest.endswith(EFFNET_SHA[1])):
             raise RuntimeError(f"EffNet model checksum mismatch: {digest}")

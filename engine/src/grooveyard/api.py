@@ -12,7 +12,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import audio, config, crates, db, discovery, djapps, jobs, library, phrasing, recommend, spotify
+from . import config, crates, db, discovery, djapps, jobs, library, phrasing, recommend, spotify
 
 log = logging.getLogger(__name__)
 TOKEN = os.environ.get("GROOVEYARD_TOKEN") or ""
@@ -20,6 +20,10 @@ TOKEN = os.environ.get("GROOVEYARD_TOKEN") or ""
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    try:
+        db.backup()  # before migrations touch the database
+    except Exception:  # noqa: BLE001  a failed backup must not stop the app
+        log.exception("database backup failed")
     db.connect()  # run schema & migrations once before accepting concurrent UI requests
     spotify.warm_playlists()  # so the playlist picker opens instantly
     yield
@@ -284,9 +288,9 @@ def track_audio(tid: int):
     else:
         path = None
         try:
-            url = recommend.preview_for(t)
-            if url:
-                path = str(audio.preview_file(url))
+            preview = recommend.fetch_preview(t)
+            if preview:
+                path = str(preview)
         except Exception:  # noqa: BLE001
             if not t["youtube_id"]:
                 raise

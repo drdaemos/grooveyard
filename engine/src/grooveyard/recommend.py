@@ -16,6 +16,7 @@ import random
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
 import requests
@@ -29,6 +30,8 @@ from .sources import Candidate, Seed, all_sources
 log = logging.getLogger(__name__)
 MAX_SEEDS = 8
 MAX_CANDIDATES = 160
+DAY = 86400
+RETRY = "retry: "  # prefix of analysis errors that say nothing about the track, e.g. a network failure
 K_NEAREST = scoring.K_NEAREST
 COLISTEN_SHARE = scoring.COLISTEN_SHARE
 COLISTEN_DECAY = scoring.COLISTEN_DECAY
@@ -56,13 +59,21 @@ def _allow_composition_fallback(title: str | None) -> bool:
     return kind in ("original", "radio", "extended")
 
 
+def _deezer_key(artist: str, title: str) -> str:
+    return f"deezer:preview:{artist}|{title}".lower()
+
+
 def _deezer_preview(artist: str, title: str) -> str | None:
-    key = f"deezer:preview:{artist}|{title}".lower()
-    cached = db.cache_get(key, 30 * 86400)
-    if cached is not None:
+    key = _deezer_key(artist, title)
+    cached = db.cache_get(key, 30 * DAY)
+    if cached or db.cache_get(key, DAY) is not None:  # "no preview" is asked again after a day
         return cached or None
     r = _http.get("https://api.deezer.com/search", params={"q": f"{artist} {title}", "limit": 5}, timeout=15)
-    items = [d for d in r.json().get("data") or [] if d.get("preview")]
+    r.raise_for_status()
+    body = r.json()
+    if "data" not in body:  # Deezer reports its rate limit as a 200 with an error body
+        raise requests.RequestException(f"Deezer search failed: {body.get('error')}")
+    items = [d for d in body["data"] or [] if d.get("preview")]
     url = ""
     for d in items:
         if same_version(artist, title, (d.get("artist") or {}).get("name", ""), d.get("title", "")):
@@ -87,6 +98,22 @@ def preview_for(track: dict) -> str | None:
     return url
 
 
+def fetch_preview(track: dict) -> Path | None:
+    """Downloaded preview of a track. Preview addresses expire, so a refused one is looked up again."""
+    url = preview_for(track)
+    if not url:
+        return None
+    try:
+        return audio.preview_file(url)
+    except requests.HTTPError as e:
+        if e.response is None or e.response.status_code not in (403, 404, 410):
+            raise
+    db.connect().execute("UPDATE tracks SET preview_url=NULL WHERE id=?", (track["id"],))
+    db.cache_drop(_deezer_key(track["artist"], track["title"]), f"spotify:preview:{track['spotify_uri']}")
+    fresh = preview_for({**track, "preview_url": None})
+    return audio.preview_file(fresh) if fresh and fresh != url else None
+
+
 def analyse_track(track_id: int, need_tempo_key: bool = True) -> bool:
     t = db.one("SELECT * FROM tracks WHERE id=?", (track_id,))
     if not t:
@@ -102,18 +129,18 @@ def analyse_track(track_id: int, need_tempo_key: bool = True) -> bool:
             source = "file"
         else:
             preview_path = None
+            failure: Exception | None = None
             try:
-                url = preview_for(t)
-                if url:
-                    preview_path = audio.preview_file(url)
+                preview_path = fetch_preview(t)
             except Exception as e:  # noqa: BLE001
                 if not t["youtube_id"]:
                     raise
+                failure = e
                 log.warning("preview fetch failed for %s - %s (%s); trying YouTube excerpt", t["artist"], t["title"], e)
             if preview_path is None and t["youtube_id"]:
                 preview_path = discovery.youtube_preview_excerpt(t["youtube_id"], config.cache_dir("previews"))
             if preview_path is None:
-                raise RuntimeError("no preview")
+                raise failure or RuntimeError("no preview")
             res = audio.analyse(
                 preview_path,
                 is_preview=True,
@@ -137,15 +164,25 @@ def analyse_track(track_id: int, need_tempo_key: bool = True) -> bool:
         )
         return emb is not None
     except Exception as e:  # noqa: BLE001
+        message = RETRY + str(e) if isinstance(e, requests.RequestException) else str(e)
         db.connect().execute(
             "INSERT OR REPLACE INTO analysis (track_id, embedding, emb_source, error, analysed_at) VALUES (?, NULL, NULL, ?, ?)",
-            (track_id, str(e)[:300], time.time()),
+            (track_id, message[:300], time.time()),
         )
         return False
 
 
 def ensure_analysis(track_ids: list[int], progress=lambda f, m: None, label: str = "analysing", workers: int = 4) -> None:
-    have = {r["track_id"] for r in db.rows("SELECT track_id FROM analysis WHERE embedding IS NOT NULL OR error IS NOT NULL")}
+    """Analyse tracks that have no result yet. Network failures are tried again every time, and
+    tracks without a preview once a day; an unreadable local file is not."""
+    have = {
+        r["track_id"]
+        for r in db.rows(
+            "SELECT a.track_id FROM analysis a JOIN tracks t ON t.id=a.track_id WHERE a.embedding IS NOT NULL"
+            " OR (a.error NOT LIKE ? AND (t.file_path IS NOT NULL OR a.analysed_at > ?))",
+            (RETRY + "%", time.time() - DAY),
+        )
+    }
     todo = [t for t in dict.fromkeys(track_ids) if t not in have]
     if not todo:
         return
@@ -362,8 +399,10 @@ def pick_seeds(track_ids: list[int], n: int | None = None) -> list[Seed]:
     return [Seed(t, meta[t]["artist"], meta[t]["title"], meta[t]["spotify_uri"]) for t in chosen if t in meta]
 
 
-def gather(crate: dict, seeds: list[Seed], crate_level: bool, progress) -> dict[str, list[Candidate]]:
-    """Candidates grouped by version-aware identity (so remixes and extended mixes stay distinct)."""
+def gather(crate: dict, seeds: list[Seed], crate_level: bool, progress) -> tuple[dict[str, list[Candidate]], list[str]]:
+    """Candidates grouped by version-aware identity (so remixes and extended mixes stay distinct),
+    and the sources that failed. Raises when failures leave no candidates at all."""
+    failed: list[str] = []
     groups: dict[str, list[Candidate]] = defaultdict(list)
     sources = all_sources()
     for i, src in enumerate(sources):
@@ -372,11 +411,14 @@ def gather(crate: dict, seeds: list[Seed], crate_level: bool, progress) -> dict[
             cands = src.for_crate(crate, seeds) if crate_level else [c for s in seeds for c in src.for_seed(s)]
         except Exception as e:  # noqa: BLE001  one source down must not stop the others
             log.warning("source %s failed: %s", src.name, e)
+            failed.append(src.name)
             continue
         for c in cands:
             if c.title:
                 groups[version_key(c.artist, c.title)].append(c)
-    return groups
+    if failed and not groups:
+        raise RuntimeError(f"No source returned tracks, so the earlier suggestions were kept. Failed: {', '.join(failed)}")
+    return groups, failed
 
 
 def _resolve_group(cands: list[Candidate]) -> dict | None:
@@ -408,7 +450,7 @@ def recommend(crate_id: int, seed_track_id: int = 0, progress=lambda f, m: None)
         seeds = [Seed(s["id"], s["artist"], s["title"], s["spotify_uri"])]
     else:
         seeds = pick_seeds(crate_ids)
-    groups = gather(crate, seeds, crate_level=not seed_track_id, progress=progress)
+    groups, failed_sources = gather(crate, seeds, crate_level=not seed_track_id, progress=progress)
 
     excluded = set(crate_ids) | ({seed_track_id} if seed_track_id else set()) | {
         r["track_id"] for r in db.rows("SELECT track_id FROM decisions WHERE crate_id=?", (crate_id,))
@@ -513,6 +555,12 @@ def recommend(crate_id: int, seed_track_id: int = 0, progress=lambda f, m: None)
             )
         )
 
+    if outside and not out_rows and db.one(
+        f"SELECT 1 FROM analysis WHERE error LIKE ? AND track_id IN ({','.join('?' * len(outside))}) LIMIT 1",
+        [RETRY + "%", *outside],
+    ):
+        raise RuntimeError("No preview could be downloaded, so the earlier suggestions were kept")
+
     progress(0.9, "ranking library tracks")
     ensure_analysis(list(named), lambda f, m: progress(0.9 + f * 0.05, m), "analysing library tracks")
     lib_rows = []
@@ -578,7 +626,12 @@ def recommend(crate_id: int, seed_track_id: int = 0, progress=lambda f, m: None)
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             out_rows + lib_rows,
         )
-    return {"outside": len(out_rows), "library": len(lib_rows), "seeds": [f"{s.artist} - {s.title}" for s in seeds]}
+    return {
+        "outside": len(out_rows),
+        "library": len(lib_rows),
+        "seeds": [f"{s.artist} - {s.title}" for s in seeds],
+        "failed_sources": failed_sources,
+    }
 
 
 ARTIST_DECAY = 0.9

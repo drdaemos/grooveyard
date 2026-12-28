@@ -8,6 +8,7 @@ Writing to rekordbox and Serato comes with DJ-app sync (MVP.md); those links are
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 
@@ -121,7 +122,8 @@ def upsert_outside(d: dict, conn=None) -> int:
 
 # ---------- sync ----------
 def _read_link(link: dict) -> list[int]:
-    """Track ids currently in a linked playlist, in order."""
+    """Track ids currently in a linked playlist, in order. Sets link["note"] when the playlist
+    could only be read in part."""
     if link["kind"] == "spotify":
         tracks = spotify.playlist_tracks(link["ref"])
         previews = spotify.playlist_previews(link["ref"]) if len(tracks) <= 100 else {}
@@ -135,7 +137,17 @@ def _read_link(link: dict) -> list[int]:
         return ids
     if link["kind"] == "rekordbox":
         return djapps.rekordbox_tracks(link["ref"])
-    return djapps.serato_tracks(link["ref"])
+    ids, missing = djapps.serato_tracks(link["ref"])
+    # Serato keeps a crate file per drive, so a disconnected drive looks like removed tracks.
+    before = [r["track_id"] for r in db.rows("SELECT track_id FROM crate_link_tracks WHERE link_id=? ORDER BY position", (link["id"],))]
+    away = djapps.serato_unreachable(link["ref"], [t for t in before if t not in set(ids)])
+    notes = []
+    if away:
+        notes.append(f"{', '.join(sorted(set(away.values())))} not connected: tracks kept from the last sync: {len(away)}")
+    if missing:
+        notes.append(f"left out because the file is missing: {len(missing)}")
+    link["note"] = "; ".join(notes) or None
+    return ids + list(away)
 
 
 def _drop_orphans(conn, crate_id: int) -> None:
@@ -185,7 +197,7 @@ def sync(crate_id: int, progress=lambda f, m: None, *, push_djapps: bool = False
                     (crate_id, tid, pos, now),
                 )
             sync_state.set_link_baseline(link["id"], ids, conn=conn)
-            conn.execute("UPDATE crate_links SET synced_at=?, error=NULL WHERE id=?", (now, link["id"]))
+            conn.execute("UPDATE crate_links SET synced_at=?, error=? WHERE id=?", (now, link.get("note"), link["id"]))
         result["links"][link["name"]] = len(ids)
     with db.tx(conn):
         _drop_orphans(conn, crate_id)
@@ -231,9 +243,12 @@ def push_djapp_links(
             if kind == "serato":
                 owned = [(int(r["id"]), r["file_path"]) for r in crate_rows if r["file_path"]]
                 unowned_skipped = len(crate_rows) - len(owned)
+                # entries the library never took in (their files are missing) stay in the crate
+                known = djapps.library_files()
+                foreign = [p for p in djapps.serato_paths(link["ref"], roots=serato_roots) if os.path.normcase(p) not in known]
                 write_res = djapps.write_serato_crate(
                     link["ref"],
-                    [p for _, p in owned],
+                    [p for _, p in owned] + foreign,
                     roots=serato_roots,
                 )
                 skipped_paths = {djapps.norm_path(s).lower() for s in (write_res.get("skipped") or [])}
@@ -250,6 +265,7 @@ def push_djapp_links(
                     "ref": link["ref"],
                     "written_tracks": len(written_ids),
                     "unowned_skipped": unowned_skipped,
+                    "kept_unknown": len(foreign),
                     "written_files": write_res["written"],
                     "cleared_files": write_res["cleared"],
                     "skipped_paths": write_res["skipped"],
