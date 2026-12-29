@@ -1,9 +1,10 @@
 """Section detectors against hand-marked sections (Raveform: club, Harmonix: pop), on library files.
 Silent, read-only.
 
-Run from engine/: uv run python ../research/evals/structure_eval.py [max_tracks] [out_dir]
+Run from engine/: uv run python ../research/evals/structure_eval.py [max_tracks] [out_dir] [music_folder]
+The music folder adds files that rekordbox lists under an old drive or does not list at all.
 """
-import csv, io, itertools, json, re, sys, time, urllib.request, zipfile
+import csv, io, itertools, json, re, shutil, sys, time, urllib.request, zipfile
 from pathlib import Path
 
 import numpy as np
@@ -98,54 +99,96 @@ def best(marks, segs, dur):
     return score([{**m, "start_s": max(0.0, m["start_s"] + c)} for m in marks], segs, dur) | {"shift": c}
 
 
-def library():
+AUDIO = {".mp3", ".flac", ".wav", ".aiff", ".aif", ".m4a", ".ogg", ".opus"}
+
+
+def unlisted(music, seen):
+    """Files in the music folder that rekordbox does not list."""
+    import mutagen
+    for f in sorted(music.rglob("*")):
+        if f.suffix.lower() not in AUDIO or f in seen: continue
+        try: tags = mutagen.File(f, easy=True); length = tags.info.length
+        except Exception: continue  # not readable as audio
+        artist, title = ((tags.get(k) or [""])[0] for k in ("artist", "title"))
+        yield str(f), f"{artist} {title}" if artist and title else re.sub(r"^[\d\s.\-_]+", "", f.stem), length, None
+
+
+def library(out, music=None):
+    """Library files, read from a copy of the database so that rekordbox's own files stay untouched."""
     from pyrekordbox import MasterDatabase
     from pyrekordbox.config import get_config
-    root = Path(get_config("rekordbox7", "db_path")).parent / "share"
-    with MasterDatabase() as rb:
+    db = Path(get_config("rekordbox7", "db_path"))
+    root = db.parent / "share"
+    copy = out / "rekordbox" / "master.db"; copy.parent.mkdir(exist_ok=True)
+    for ext in ("", "-wal"):
+        if Path(f"{db}{ext}").exists(): shutil.copyfile(f"{db}{ext}", f"{copy}{ext}")
+    with MasterDatabase(path=copy, db_dir=db.parent) as rb:
+        found = {}
         for c in rb.get_content():
-            if c.FolderPath and Path(c.FolderPath).is_file():
-                ext = root / c.AnalysisDataPath.lstrip("/\\") if c.AnalysisDataPath else None
-                yield c.FolderPath, f"{c.ArtistName or ''} {c.Title or ''}", c.Length or 0, ext.with_suffix(".EXT") if ext else None
+            if not c.FolderPath: continue
+            f = Path(c.FolderPath)
+            if not f.is_file():
+                f = music / f.relative_to(f.anchor) if music and f.anchor else None  # the drive moved
+                if f is None or not f.is_file() or f in found: continue
+            ext = root / c.AnalysisDataPath.lstrip("/\\") if c.AnalysisDataPath else None
+            found[f] = str(f), f"{c.ArtistName or ''} {c.Title or ''}", c.Length or 0, ext.with_suffix(".EXT") if ext else None
+    yield from found.values()
+    if music: yield from unlisted(music, found)
 
 
-def main():
-    limit = int(sys.argv[1]) if len(sys.argv) > 1 else 40
-    out = Path(sys.argv[2] if len(sys.argv) > 2 else "structure_eval_out"); out.mkdir(exist_ok=True)
+def closest(w, duration, index):
+    """The file with the most similar title among those of the right length."""
+    sim = lambda x: len(w & x[0]) / max(len(w | x[0]), 1)
+    b = max((x for x in index if abs(x[3] - duration) <= 4), key=sim, default=None)
+    return b if b and sim(b) >= 0.75 else None
+
+
+def matches(out, music=None):
+    """(hand-marked track, library file) pairs, held-out club tracks first, club and pop in turn."""
     truth_file = out / "segments.json"
     if not truth_file.exists():
         with zipfile.ZipFile(io.BufferedReader(Remote(URL), 1 << 20)) as z:
             truth_file.write_bytes(z.read("raveform/structures/segments.json"))
     marked = json.loads(truth_file.read_text(encoding="utf-8"))
-    lib = list(library())
+    lib = list(library(out, music))
     n_pssi = sum(bool(e and phrasing.read_rekordbox_pssi(e)) for *_, e in lib[:300])
     print(f"library files {len(lib)}; rekordbox phrases on {n_pssi} of the first {min(300, len(lib))}")
     pairs = []
     index = [(words(n), p, n, d, e) for p, n, d, e in lib]
     for t in marked:
         w = words(re.sub(r"^\[\d+\]", "", t["title"]))
-        best = max(index, key=lambda x: len(w & x[0]) / max(len(w | x[0]), 1))
-        sim = len(w & best[0]) / max(len(w | best[0]), 1)
-        if sim >= 0.75 and abs(best[3] - t["duration"]) <= 4: pairs.append((t, best))
+        if b := closest(w, t["duration"], index): pairs.append((t, b))
     raveform = len(pairs)
     for t in harmonix(out):
         w = words(t["title"])
-        b = max(index, key=lambda x: len(w & x[0]) / max(len(w | x[0]), 1))
-        if len(w & b[0]) / max(len(w | b[0]), 1) >= 0.75 and abs(b[3] - t["duration"]) <= 4: pairs.append((t, b))
+        if b := closest(w, t["duration"], index): pairs.append((t, b))
     print("Raveform matches:", raveform, " Harmonix matches:", len(pairs) - raveform)
     # Fold 3 of Raveform was held out when the weights were trained. The fold of a Harmonix song is unknown.
     club = sorted((p for p in pairs if p[0]["fold"] >= 0), key=lambda p: p[0]["fold"] != 3)
     pop = [p for p in pairs if p[0]["fold"] < 0]
     pairs = [p for two in itertools.zip_longest(club, pop) for p in two if p]
     print("matched to hand-marked tracks:", len(pairs), "of which held out:", sum(p[0]["fold"] == 3 for p in pairs))
+    return pairs
+
+
+def cached_activations(cache, path):
+    """Model output and the seconds it took, from the cache if a run already made it."""
+    if not cache.exists():
+        t0 = time.time(); act = structure.activations(path)
+        np.savez_compressed(cache, seconds=time.time() - t0, **act)
+    act = dict(np.load(cache))
+    return act, float(act.pop("seconds"))
+
+
+def main():
+    limit = int(sys.argv[1]) if len(sys.argv) > 1 else 40
+    out = Path(sys.argv[2] if len(sys.argv) > 2 else "structure_eval_out"); out.mkdir(exist_ok=True)
+    music = Path(sys.argv[3]) if len(sys.argv) > 3 else None
     rows = []
-    for t, (_, path, name, _, ext) in pairs[:limit]:
+    for t, (_, path, name, _, ext) in matches(out, music)[:limit]:
         t0 = time.time(); old = phrasing.analyse_audio(path); t_old = time.time() - t0
         dur = old["duration_s"]
-        cache = out / f"{t['key']}.npz"; t0 = time.time()
-        if cache.exists(): act = dict(np.load(cache))
-        else: act = structure.activations(path); np.savez_compressed(cache, **act)
-        t_new = time.time() - t0
+        act, t_new = cached_activations(out / f"{t['key']}.npz", path)
         secs = [s for s in (t["sections"] or harmonix_sections(t["key"])) if s["name"] != "end"]
         # The marked audio came from YouTube and may start earlier or later than this file. Every
         # detector gets the shift that suits it best, so none is favoured.
