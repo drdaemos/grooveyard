@@ -16,6 +16,9 @@ const PHRASE_STYLES: Record<string, PhraseStyle> = {
   build: { short: "Build", full: "Build", color: "#f59e0b", text: "#fde68a" },
   drop: { short: "Drop", full: "Drop", color: "#f43f5e", text: "#fecdd3" },
   breakdown: { short: "Break", full: "Breakdown", color: "#2dd4bf", text: "#99f6e4" },
+  chorus: { short: "Chorus", full: "Chorus", color: "#f43f5e", text: "#fecdd3" },
+  bridge: { short: "Bridge", full: "Bridge", color: "#2dd4bf", text: "#99f6e4" },
+  instrumental: { short: "Inst", full: "Instrumental", color: "#f59e0b", text: "#fde68a" },
   cooldown: { short: "Cool", full: "Cooldown", color: "#a3e635", text: "#d9f99d" },
   outro: { short: "Outro", full: "Outro", color: "#94a3b8", text: "#e2e8f0" },
 };

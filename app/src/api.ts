@@ -47,7 +47,7 @@ export type Rec = Track & {
 export type PhraseSegment = {
   start_s: number;
   end_s: number;
-  label: "intro" | "verse" | "build" | "drop" | "breakdown" | "cooldown" | "outro" | string;
+  label: "intro" | "verse" | "build" | "drop" | "breakdown" | "cooldown" | "chorus" | "bridge" | "instrumental" | "outro" | string;
   energy: number;
   bars?: number;
   phrases?: number[]; // times of the 8-bar marks inside the section

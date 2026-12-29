@@ -1,8 +1,9 @@
-"""Section detectors against the hand-marked Raveform sections, on library files. Silent, read-only.
+"""Section detectors against hand-marked sections (Raveform: club, Harmonix: pop), on library files.
+Silent, read-only.
 
 Run from engine/: uv run python ../research/evals/structure_eval.py [max_tracks] [out_dir]
 """
-import csv, io, json, re, sys, time, urllib.request, zipfile
+import csv, io, itertools, json, re, sys, time, urllib.request, zipfile
 from pathlib import Path
 
 import numpy as np
@@ -51,7 +52,32 @@ def f1(ref, est, tol):
     return 2 * hits(ref, est, tol) / max(len(ref) + len(est), 1)
 
 
-COARSE = {"drop": "high", "breakdown": "low", "intro": "edge", "outro": "edge", "build": "mid", "cooldown": "mid", "verse": "mid"}
+HARMONIX = "https://raw.githubusercontent.com/urinieto/harmonixset/master/dataset/"
+SONG_WORDS = {"intro": "intro", "outro": "outro", "verse": "verse", "prechorus": "verse", "chorus": "chorus", "postchorus": "chorus",
+              "break": "breakdown", "breakdown": "breakdown", "bridge": "bridge", "inst": "instrumental", "instrumental": "instrumental",
+              "solo": "instrumental"}
+
+
+def fetch(url):
+    with urllib.request.urlopen(url) as r: return r.read().decode("utf-8")
+
+
+def harmonix(out):
+    """The pop set in the same shape as Raveform's; the marks are fetched only for matched songs."""
+    f = out / "harmonix.csv"
+    if not f.exists(): f.write_text(fetch(HARMONIX + "metadata.csv"), encoding="utf-8")
+    for r in csv.DictReader(io.StringIO(f.read_text(encoding="utf-8"))):
+        yield {"key": r["File"], "title": f"{r['Artist']} {r['Title']}", "duration": float(r["Duration"]), "genre": r["Genre"],
+               "fold": -1, "average_bpm": float(r["BPM"]), "sections": None}
+
+
+def harmonix_sections(key):
+    lines = [l.split(None, 1) for l in fetch(HARMONIX + f"segments/{key}.txt").splitlines() if l.strip()]
+    name = lambda n: re.sub(r"[^a-z]", "", n.lower())
+    return [{"name": name(n), "start": float(t)} for t, n in lines]
+
+
+COARSE = {"chorus": "high", "bridge": "low", "instrumental": "mid", "drop": "high", "breakdown": "low", "intro": "edge", "outro": "edge", "build": "mid", "cooldown": "mid", "verse": "mid"}
 
 
 def score(truth, segs, dur):
@@ -101,7 +127,16 @@ def main():
         best = max(index, key=lambda x: len(w & x[0]) / max(len(w | x[0]), 1))
         sim = len(w & best[0]) / max(len(w | best[0]), 1)
         if sim >= 0.75 and abs(best[3] - t["duration"]) <= 4: pairs.append((t, best))
-    pairs.sort(key=lambda p: p[0]["fold"] != 3)  # fold 3 was held out when the weights were trained
+    raveform = len(pairs)
+    for t in harmonix(out):
+        w = words(t["title"])
+        b = max(index, key=lambda x: len(w & x[0]) / max(len(w | x[0]), 1))
+        if len(w & b[0]) / max(len(w | b[0]), 1) >= 0.75 and abs(b[3] - t["duration"]) <= 4: pairs.append((t, b))
+    print("Raveform matches:", raveform, " Harmonix matches:", len(pairs) - raveform)
+    # Fold 3 of Raveform was held out when the weights were trained. The fold of a Harmonix song is unknown.
+    club = sorted((p for p in pairs if p[0]["fold"] >= 0), key=lambda p: p[0]["fold"] != 3)
+    pop = [p for p in pairs if p[0]["fold"] < 0]
+    pairs = [p for two in itertools.zip_longest(club, pop) for p in two if p]
     print("matched to hand-marked tracks:", len(pairs), "of which held out:", sum(p[0]["fold"] == 3 for p in pairs))
     rows = []
     for t, (_, path, name, _, ext) in pairs[:limit]:
@@ -111,10 +146,10 @@ def main():
         if cache.exists(): act = dict(np.load(cache))
         else: act = structure.activations(path); np.savez_compressed(cache, **act)
         t_new = time.time() - t0
-        secs = [s for s in t["sections"] if s["name"] != "end"]
+        secs = [s for s in (t["sections"] or harmonix_sections(t["key"])) if s["name"] != "end"]
         # The marked audio came from YouTube and may start earlier or later than this file. Every
         # detector gets the shift that suits it best, so none is favoured.
-        marks = [{"start_s": s["start"], "label": structure.APP_LABELS[s["name"]]} for s in secs]
+        marks = [{"start_s": s["start"], "label": (dict(structure.CLUB) if t["fold"] >= 0 else SONG_WORDS).get(s["name"], "verse")} for s in secs]
         row = dict(key=t["key"], name=name, fold=t["fold"], genre=t["genre"], t_old=t_old, t_new=t_new)
         dets = {"old": old["segments"], "new": structure.decode(act, dur)["segments"]}
         rb = phrasing.read_rekordbox_pssi(ext) if ext else None
@@ -127,14 +162,16 @@ def main():
             for gap in (3, 6, 9, 12):
                 s = best(marks, structure.decode(act, dur, min_prob=th, min_gap_s=gap)["segments"], dur)
                 row[f"sweep_{th}_{gap}"] = round(float(s["hr05"]), 3)
-        conf = structure.decode(act, dur)["bpm"]
+        d = structure.decode(act, dur); conf = d["bpm"]
+        row.update(club_sure=d["club_sure"], song_sure=d["song_sure"], club_prob=round(float(act["club_prob"]), 3))
         row["bpm_ok"] = bool(conf and abs(conf / t["average_bpm"] - 1) < 0.02)
         rows.append(row)
         print(f"{name[:46]:46} fold {t['fold']} old {row['old_hr05']:.2f} new {row['new_hr05']:.2f} {t_new:.0f}s", flush=True)
     keys = sorted({k for r in rows for k in r})
     with open(out / "results.csv", "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, keys); w.writeheader(); w.writerows(rows)
-    for sub, rs in (("all", rows), ("held out", [r for r in rows if r["fold"] == 3])):
+    for sub, rs in (("all", rows), ("club", [r for r in rows if r["fold"] >= 0]), ("club, held out", [r for r in rows if r["fold"] == 3]),
+                    ("pop", [r for r in rows if r["fold"] < 0])):
         print(f"\n{sub}: {len(rs)} tracks")
         for k in keys:
             v = [r[k] for r in rs if k in r and not isinstance(r[k], str)]

@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 
 import numpy as np
+import pytest
 from test_phrasing import _make_structured_track
 
 from grooveyard import db, phrasing, structure
@@ -13,11 +14,15 @@ def _act(duration_s: float, cuts: dict[float, float], labels: list[tuple[float, 
     section = np.zeros(n)
     for t, p in cuts.items():
         section[int(t * structure.FPS)] = p
-    label = np.zeros((len(structure.MODEL_LABELS), n))
-    for (a, name), b in zip(labels, [t for t, _ in labels[1:]] + [duration_s]):
-        label[structure.MODEL_LABELS.index(name), int(a * structure.FPS): int(b * structure.FPS)] = 1.0
+    out = {}
+    for key, names in (("club", structure.CLUB), ("song", structure.SONG)):
+        order = [n for n, _ in names]
+        out[key] = np.full((len(order), n), 0.05)
+        if all(name in order for _, name in labels):
+            for (a, name), b in zip(labels, [t for t, _ in labels[1:]] + [duration_s]):
+                out[key][order.index(name), int(a * structure.FPS): int(b * structure.FPS)] = 1.0
     beats = np.arange(0, duration_s, 60 / bpm)
-    return {"section": section, "label": label, "beats": beats, "downbeats": beats[::4]}
+    return {"section": section, **out, "beats": beats, "downbeats": beats[::4]}
 
 
 def test_decode_labels_counts_bars_and_marks_phrases():
@@ -27,6 +32,11 @@ def test_decode_labels_counts_bars_and_marks_phrases():
     assert [(s["start_s"], s["end_s"], s["label"], s["bars"]) for s in out["segments"]] == [
         (0.0, 32.0, "intro", 16), (32.0, 64.0, "build", 16), (64.0, 96.0, "drop", 16)]
     assert out["segments"][1]["phrases"] == [48.0]
+
+
+def test_pop_songs_get_song_names():
+    act = _act(90, {30: 0.6, 60: 0.8}, [(0, "intro"), (30, "verse"), (60, "chorus")])
+    assert [s["label"] for s in structure.decode(act, 90.0)["segments"]] == ["intro", "verse", "chorus"]
 
 
 def test_cuts_move_to_a_near_bar_line_only():
@@ -80,3 +90,17 @@ def test_a_failing_model_keeps_the_quick_sections_and_is_not_retried(tmp_path, m
     assert res["source"] == "dsp" and len(res["segments"]) >= 4
     phrasing.get_or_analyse(tid)
     assert len(calls) == 1
+
+
+def test_low_memory_beat_decoder_matches_madmom():
+    downbeats = pytest.importorskip("madmom_infer.features.downbeats")
+    rng = np.random.default_rng(0)
+    act = np.full((1500, 2), 0.02) + rng.random((1500, 2)) * 0.1
+    act[::47, 0] = 0.6
+    act[::188] = (0.05, 0.7)
+    tracker = downbeats.DBNDownBeatTrackingProcessor(beats_per_bar=[3, 4], fps=100)
+    for hmm in tracker.hmms:
+        path, score = hmm.viterbi(act)
+        mine, my_score = structure._viterbi(hmm, act)
+        assert np.array_equal(path, mine)
+        assert my_score == pytest.approx(score)
