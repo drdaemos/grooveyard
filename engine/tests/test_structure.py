@@ -104,3 +104,28 @@ def test_low_memory_beat_decoder_matches_madmom():
         mine, my_score = structure._viterbi(hmm, act)
         assert np.array_equal(path, mine)
         assert my_score == pytest.approx(score)
+
+
+def test_graphics_card_failure_falls_back_to_cpu(monkeypatch):
+    torch = pytest.importorskip("torch")
+    used = []
+
+    def infer(stereo, m, device):
+        used.append(device)
+        if device == "cuda" and len(used) == 1:
+            raise torch.cuda.OutOfMemoryError("out of memory")
+        return {"device": device}
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(structure, "_infer", infer)
+    assert structure._infer_anywhere(None, {}) == {"device": "cpu"}
+    assert structure._infer_anywhere(None, {}) == {"device": "cuda"}  # the next track tries the card again
+    assert used == ["cuda", "cpu", "cuda"]
+
+
+def test_without_a_graphics_card_the_cpu_is_used(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(structure, "_infer", lambda stereo, m, device: {"device": device})
+    assert structure._infer_anywhere(None, {}) == {"device": "cpu"}

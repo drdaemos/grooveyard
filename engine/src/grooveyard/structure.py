@@ -68,7 +68,6 @@ def _load() -> dict[str, Any]:
         from demucs_infer.pretrained import get_model
         from omegaconf import OmegaConf
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
         saved = torch.load(_weights(), map_location="cpu", weights_only=True)
         cfg, state, prefix = saved["config"], saved["state_dict"], "function_classifier."
         net = AllInOne(OmegaConf.create({**cfg, "data": cfg["data"]["raveform"]}))
@@ -79,8 +78,7 @@ def _load() -> dict[str, Any]:
         net.load_state_dict({k.replace(prefix + "raveform.", prefix): v for k, v in state.items()
                              if not k.startswith((prefix + "harmonix.", "dataset_classifier."))})
         demucs = get_model("htdemucs")
-        _models.update(net=net.to(device).eval(), song=song.to(device).eval(), kind=kind.to(device).eval(),
-                       demucs=demucs.eval(), spec=build_spec_processor(), device=device)
+        _models.update(net=net.eval(), song=song.eval(), kind=kind.eval(), demucs=demucs.eval(), spec=build_spec_processor())
     return _models
 
 
@@ -135,7 +133,7 @@ def _grid(beat: np.ndarray, downbeat: np.ndarray, threshold: float) -> tuple[np.
     return found[:, 0], found[found[:, 1] == 1, 0]
 
 
-def _spectrograms(stereo: np.ndarray, m: dict[str, Any]) -> np.ndarray:
+def _spectrograms(stereo: np.ndarray, m: dict[str, Any], device: str) -> np.ndarray:
     """(stem, frame, band) log spectrograms of the four stems of (2, n) audio at 44.1 kHz."""
     import torch
     from demucs_infer.apply import apply_model
@@ -144,7 +142,7 @@ def _spectrograms(stereo: np.ndarray, m: dict[str, Any]) -> np.ndarray:
     x = torch.from_numpy(stereo)
     ref = x.mean(0)
     mean, std = ref.mean(), ref.std() + 1e-8
-    out = apply_model(m["demucs"], ((x - mean) / std)[None], device=m["device"], shifts=0, overlap=0.1, split=True)[0]
+    out = apply_model(m["demucs"], ((x - mean) / std)[None], device=device, shifts=0, overlap=0.1, split=True)[0]
     out = (out * std + mean).mean(1).cpu().numpy()
     names = list(m["demucs"].sources)
     specs = []
@@ -162,32 +160,54 @@ def _load_stereo(path: str | Path) -> np.ndarray:
     return np.ascontiguousarray(np.repeat(y, 2, axis=0) if y.shape[0] == 1 else y[:2])
 
 
-def activations(path: str | Path) -> dict[str, np.ndarray]:
-    """Raw model output for a file: boundary probability, label probabilities, beats and bar lines."""
+def _infer(stereo: np.ndarray, m: dict[str, Any], device: str) -> dict[str, np.ndarray]:
+    """Per-frame model output, computed on `device`."""
     import torch
 
+    for name in ("net", "song", "kind", "demucs"):
+        m[name].to(device)
+    with torch.inference_mode():
+        spec = torch.from_numpy(_spectrograms(stereo, m, device))[None].to(device)
+        hidden: list[Any] = []
+        hook = m["net"].function_classifier.register_forward_pre_hook(lambda _, args: hidden.append(args[0]))
+        try:
+            out = m["net"](spec)
+        finally:
+            hook.remove()
+        song = m["song"](hidden[0])
+        kind = m["kind"](hidden[0]).mean(dim=-1)  # (1, 2): pop song, club track
+        raw = {
+            "section": torch.sigmoid(out.logits_section[0]),
+            "club": torch.softmax(out.logits_function[0], dim=0),
+            "song": torch.softmax(song[0], dim=0),
+            "beat": torch.sigmoid(out.logits_beat[0]),
+            "downbeat": torch.sigmoid(out.logits_downbeat[0]),
+        }
+        act = {k: v.cpu().numpy() for k, v in raw.items()}
+        act["club_prob"] = torch.softmax(kind[0], dim=0)[1].cpu().numpy()
+    return act
+
+
+def _infer_anywhere(stereo: np.ndarray, m: dict[str, Any]) -> dict[str, np.ndarray]:
+    """Model output from the graphics card, or from the CPU if there is none or it fails on this track."""
+    import torch
+
+    if torch.cuda.is_available():
+        try:
+            return _infer(stereo, m, "cuda")
+        except RuntimeError as exc:  # includes running out of graphics memory
+            log.warning("section model failed on the graphics card, using the CPU for this track: %s", exc)
+        finally:
+            torch.cuda.empty_cache()  # leave the memory to other programs between tracks
+    return _infer(stereo, m, "cpu")
+
+
+def activations(path: str | Path) -> dict[str, np.ndarray]:
+    """Raw model output for a file: boundary probability, label probabilities, beats and bar lines."""
     stereo = _load_stereo(path)
     with _lock:
         m = _load()
-        with torch.inference_mode():
-            spec = torch.from_numpy(_spectrograms(stereo, m))[None].to(m["device"])
-            hidden: list[Any] = []
-            hook = m["net"].function_classifier.register_forward_pre_hook(lambda _, args: hidden.append(args[0]))
-            try:
-                out = m["net"](spec)
-            finally:
-                hook.remove()
-            song = m["song"](hidden[0])
-            kind = m["kind"](hidden[0]).mean(dim=-1)  # (1, 2): pop song, club track
-            raw = {
-                "section": torch.sigmoid(out.logits_section[0]),
-                "club": torch.softmax(out.logits_function[0], dim=0),
-                "song": torch.softmax(song[0], dim=0),
-                "beat": torch.sigmoid(out.logits_beat[0]),
-                "downbeat": torch.sigmoid(out.logits_downbeat[0]),
-            }
-            act = {k: v.cpu().numpy() for k, v in raw.items()}
-            act["club_prob"] = torch.softmax(kind[0], dim=0)[1].cpu().numpy()
+        act = _infer_anywhere(stereo, m)
         act["beats"], act["downbeats"] = _grid(act.pop("beat"), act.pop("downbeat"), m["net"].cfg.best_threshold_downbeat)
     return act
 
