@@ -56,7 +56,7 @@ export function ErrorText({ children }: { children: ReactNode }) {
   return <div className="selectable text-xs whitespace-pre-wrap text-destructive">{children}</div>;
 }
 
-type Ask = { title: string; body: ReactNode; action: string };
+type Ask = { title: string; body: ReactNode; action: string; safe?: boolean };
 
 /** An in-app replacement for window.confirm: `if (await confirm({...})) ...`. */
 export function useConfirm() {
@@ -75,7 +75,7 @@ export function useConfirm() {
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel onClick={() => close(false)}>Cancel</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" onClick={() => close(true)}>
+          <AlertDialogAction variant={ask?.safe ? "default" : "destructive"} onClick={() => close(true)}>
             {ask?.action}
           </AlertDialogAction>
         </AlertDialogFooter>

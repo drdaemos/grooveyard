@@ -317,6 +317,19 @@ def verify_login() -> dict:
         return {"ok": False, "error": str(e)}
 
 
+def create_playlist(name: str) -> str:
+    """Make an empty playlist in the owner's library; return its URI."""
+    from spotapi.playlist import PlaylistHandler
+
+    async def go():
+        async with _private() as p:
+            return (await PlaylistHandler(p.session).create_playlist(name)).playlist_id
+
+    uri = _run(go())
+    db.cache_drop(_playlists_key())
+    return uri
+
+
 def add_to_playlist(playlist_uri: str, track_uris: list[str]) -> None:
     from spotapi import Playlist
 
@@ -328,10 +341,13 @@ def add_to_playlist(playlist_uri: str, track_uris: list[str]) -> None:
 
 
 def remove_from_playlist(playlist_uri: str, track_uris: list[str]) -> None:
+    """Remove every occurrence of the tracks, so that a repeated one does not come back on sync."""
     from spotapi import Playlist
 
     async def go():
         async with _private() as p:
-            await Playlist(p.session, _id(playlist_uri)).remove_tracks(*track_uris)
+            playlist = Playlist(p.session, _id(playlist_uri))
+            entries = [e async for e in playlist.items() if e.uri in set(track_uris)]
+            await playlist.remove_occurrences(*entries)
 
     _run(go())

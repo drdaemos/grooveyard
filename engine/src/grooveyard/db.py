@@ -88,6 +88,8 @@ CREATE TABLE IF NOT EXISTS crate_links (   -- playlists from other tools that fe
     ref TEXT NOT NULL,                 -- Spotify URI, rekordbox playlist id, Serato .crate path
     name TEXT NOT NULL,
     synced_at REAL, error TEXT,
+    two_way INTEGER NOT NULL DEFAULT 0, -- 1 = sync also writes the crate's changes to the playlist
+    written TEXT,                      -- fingerprint of the Serato crate files as last written here
     UNIQUE (crate_id, kind, ref)
 );
 
@@ -216,6 +218,11 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     file_cols = {r["name"] for r in conn.execute("PRAGMA table_info(track_files)").fetchall()}
     if "tags_mtime" not in file_cols:
         conn.execute("ALTER TABLE track_files ADD COLUMN tags_mtime REAL")
+    link_cols = {r["name"] for r in conn.execute("PRAGMA table_info(crate_links)").fetchall()}
+    if "two_way" not in link_cols:
+        conn.execute("ALTER TABLE crate_links ADD COLUMN two_way INTEGER NOT NULL DEFAULT 0")
+    if "written" not in link_cols:
+        conn.execute("ALTER TABLE crate_links ADD COLUMN written TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS tracks_composition_key ON tracks(composition_key)")
     conn.execute("CREATE INDEX IF NOT EXISTS tracks_version_key ON tracks(version_key)")
 
@@ -523,7 +530,13 @@ def merge_tracks(keep_id: int, drop_id: int, conn: sqlite3.Connection | None = N
     drop = conn.execute("SELECT * FROM tracks WHERE id=?", (drop_id,)).fetchone()
     if drop is None or keep_id == drop_id:
         return
-    for table in ("crate_tracks", "crate_link_tracks", "decisions"):
+    sync_tables = [
+        r[0] for r in conn.execute(  # made on first use by sync_state
+            "SELECT name FROM sqlite_master WHERE type='table'"
+            " AND name IN ('crate_link_baseline', 'crate_link_pushed', 'crate_removals')"
+        ).fetchall()
+    ]
+    for table in ("crate_tracks", "crate_link_tracks", "decisions", *sync_tables):
         conn.execute(
             f"UPDATE OR IGNORE {table} SET track_id=? WHERE track_id=?", (keep_id, drop_id)
         )

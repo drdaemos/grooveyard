@@ -226,6 +226,21 @@ def add_link(cid: int, body: dict = Body(...)):
     return {"links": crates.links(cid), "job": _sync_job(cid)}
 
 
+@app.patch("/crates/{cid}/links/{link_id}")
+def update_link(cid: int, link_id: int, body: dict = Body(...)):
+    """Body: two_way. Turning it on syncs right away."""
+    on = bool(body["two_way"])
+    crates.set_two_way(cid, link_id, on)
+    return {"links": crates.links(cid), "job": _sync_job(cid) if on else None}
+
+
+@app.post("/crates/{cid}/playlists")
+def create_playlist(cid: int, body: dict = Body(...)):
+    """Body: kind. Makes a Spotify playlist or Serato crate with this crate's name and tracks."""
+    crates.create_playlist(cid, body["kind"])
+    return {"links": crates.links(cid), "job": _sync_job(cid)}
+
+
 @app.delete("/crates/{cid}/links/{link_id}")
 def remove_link(cid: int, link_id: int):
     crates.remove_link(cid, link_id)
@@ -236,6 +251,11 @@ def remove_link(cid: int, link_id: int):
 def delete_crate(cid: int):
     crates.delete(cid)
     return {"ok": True}
+
+
+@app.post("/sync")
+def sync_all():
+    return jobs.start("sync-all", crates.sync_all, key="sync-all")
 
 
 @app.post("/crates/{cid}/sync")

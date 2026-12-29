@@ -82,7 +82,11 @@ export type Link = {
   synced_at: number | null;
   error: string | null;
   tracks: number;
+  two_way: number; // 1 = sync also writes the crate's changes to it
 };
+
+/** What a sync wrote to each playlist that syncs both ways, by the playlist's name. */
+export type Written = Record<string, { added: number; removed: number; left_out: number }>;
 
 export type SourcePlaylist = { ref: string; name: string; folder?: string };
 

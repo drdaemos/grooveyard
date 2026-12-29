@@ -1,5 +1,5 @@
 import { useState, type DragEvent } from "react";
-import { Add01Icon, Settings01Icon } from "@hugeicons/core-free-icons";
+import { Add01Icon, RefreshIcon, Settings01Icon } from "@hugeicons/core-free-icons";
 import { toast } from "sonner";
 import { api, SOURCE_LABEL, waitForJob, type Crate, type Job, type SourceKind, type Status } from "./api";
 import { SourcePicker, type Picked } from "./SourcePicker";
@@ -88,6 +88,7 @@ export function Sidebar({
   onSettings: () => void;
 }) {
   const [libJob, setLibJob] = useState<Job | null>(null);
+  const [allJob, setAllJob] = useState<Job | null>(null);
   const running = status?.jobs.find((j) => j.status === "running" && j.kind.startsWith("library"));
   const job = libJob?.status === "running" ? libJob : running ?? null;
   const lib = status?.library;
@@ -106,6 +107,21 @@ export function Sidebar({
     } catch (err) {
       toast.error(String(err));
     }
+  };
+
+  const linked = crates.some((c) => c.sources);
+  const syncJob = allJob?.status === "running" ? allJob : (status?.jobs.find((j) => j.status === "running" && j.kind === "sync-all") ?? null);
+  const syncAll = async () => {
+    try {
+      const j = await waitForJob(await api<Job>("/sync", { method: "POST" }), setAllJob);
+      const { crates: n, problems } = j.result as { crates: number; problems: string[] };
+      if (problems.length) toast.warning(`Synced ${n} crates, with problems`, { description: problems.join("\n"), descriptionClassName: "whitespace-pre-line", duration: 20000 });
+      else toast.success(n === 1 ? "Synced 1 crate" : `Synced ${n} crates`);
+    } catch (e) {
+      toast.error(String(e));
+    }
+    if (selected !== null) window.dispatchEvent(new CustomEvent(CRATE_CHANGED, { detail: selected }));
+    onChanged();
   };
 
   const runLibrary = async (path: string) => {
@@ -157,6 +173,17 @@ export function Sidebar({
           onSelect(id);
         }}
       />
+      {syncJob ? (
+        <JobProgress job={syncJob} className="px-2 py-1" barClassName="w-16" />
+      ) : (
+        linked && (
+          <Tip tip="Sync every crate with its linked playlists">
+            <Button variant="ghost" className="justify-start text-muted-foreground" onClick={syncAll}>
+              <Icon icon={RefreshIcon} /> Sync all crates
+            </Button>
+          </Tip>
+        )
+      )}
       <div className="flex-1" />
       <div className="flex flex-col gap-2 border-t pt-2">
         <SectionTitle>Library</SectionTitle>

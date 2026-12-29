@@ -6,8 +6,10 @@ playlists with process-running and automatic DB backup guards.
 """
 from __future__ import annotations
 
+import hashlib
 import ntpath
 import os
+import re
 import shutil
 import string
 import struct
@@ -86,7 +88,16 @@ def _tlv(b: bytes) -> Iterator[tuple[str, bytes]]:
 
 
 def _crate_name(stem: str) -> str:
-    return stem.replace("%%", " › ").replace("␛␛2f", "/")
+    return re.sub("␛␛([0-9a-f]{2})", lambda m: chr(int(m[1], 16)), stem.replace("%%", " › "))
+
+
+def serato_stem(name: str) -> str:
+    """File stem for a new top-level crate. Serato writes a character that file names can't hold
+    as two escape signs and its hex code, and reads %% as a subcrate separator."""
+    name = re.sub("%{2,}", "%", " ".join(name.split())).rstrip(". ")
+    if not name:
+        raise ValueError("The crate needs a name first")
+    return re.sub(r'[\\/:*?"<>|]', lambda m: f"␛␛{ord(m[0]):02x}", name)
 
 
 def _root_drive(root: Path) -> str:
@@ -315,6 +326,118 @@ def write_serato_crate(
         "tracks": total_tracks,
         "skipped": skipped,
     }
+
+
+def is_serato_running() -> bool:
+    import psutil
+
+    for proc in psutil.process_iter(["name"]):
+        try:
+            if (proc.info.get("name") or "").lower().startswith("serato dj"):
+                return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return False
+
+
+def serato_has(ref: str) -> bool:
+    return bool(_crate_files(ref))
+
+
+def serato_fingerprint(ref: str) -> str:
+    """Changes when any of the crate's files changes."""
+    h = hashlib.sha256()
+    for _, f in _crate_files(ref):
+        h.update(str(f).encode("utf-8") + b"\0" + f.read_bytes())
+    return h.hexdigest()
+
+
+SERATO_BACKUP_KEEP = 200  # one folder per crate write; crate files are small
+
+
+def _backup_serato(files: list[tuple[str, Path]]) -> Path | None:
+    files = [(drive, f) for drive, f in files if f.is_file()]
+    if not files:
+        return None
+    base = config.data_dir() / "backups" / "serato"
+    dest = base / datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+    for drive, f in files:
+        folder = dest / (drive.rstrip(":") or "root")
+        folder.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f, folder / f.name)
+    for old in sorted(base.iterdir())[:-SERATO_BACKUP_KEEP]:
+        shutil.rmtree(old, ignore_errors=True)
+    return dest
+
+
+def edit_serato_crate(ref: str, add: list[str], remove: list[str]) -> dict[str, Any]:
+    """Add and remove track paths in a Serato crate, creating it if needed. Everything else in its
+    files stays: column layout, order, and entries the app does not know.
+
+    Serato 4 and 5 keep crates in a database and use these files for exchange: on start it reads
+    the ones that changed since it last wrote them, and on exit it writes them all again. So it
+    has to be closed, or its exit would undo the edit. Returns the paths it could not add, because
+    Serato has no folder on their drive.
+    """
+    if is_serato_running():
+        raise RuntimeError("Serato is open. Close it and sync again")
+    roots: dict[str, Path] = {}
+    for root, _ in _crate_files(ref):  # a drive's folder that already holds the crate goes first
+        roots.setdefault(_root_drive(root).upper(), root)
+    for root in serato_roots():
+        roots.setdefault(_root_drive(root).upper(), root)
+    if not roots:
+        raise FileNotFoundError("No Serato folder found on this computer")
+
+    additions: dict[str, list[str]] = {}
+    skipped: list[str] = []
+    for p in dict.fromkeys(add):
+        drive, tail = os.path.splitdrive(norm_path(p))
+        if drive.upper() in roots:
+            additions.setdefault(drive.upper(), []).append(tail.replace("\\", "/").lstrip("/"))
+        else:
+            skipped.append(p)
+    gone = {os.path.normcase(norm_path(p)) for p in remove}
+
+    stem = Path(ref).stem if ref.lower().endswith(".crate") else ref
+    existing = {f for _, f in _crate_files(ref)}
+    targets = [(root, f) for root, f in _crate_files(ref)]
+    targets += [
+        (root, f) for drive, root in roots.items()
+        if drive in additions and (f := root / "Subcrates" / f"{stem}.crate") not in existing
+    ]
+    if not targets:  # nothing to put in a new crate yet; Serato still gets to know it
+        root = next(iter(roots.values()))
+        targets = [(root, root / "Subcrates" / f"{stem}.crate")]
+
+    writes: list[tuple[str, Path, bytes]] = []
+    for root, f in targets:
+        drive = _root_drive(root).upper()
+        old = f.read_bytes() if f in existing else b""
+        records = list(_tlv(old)) if old else [("vrsn", _SERATO_CRATE_VERSION.encode("utf-16-be"))]
+        if old and b"".join(_encode_tlv(t, v) for t, v in records) != old:
+            raise ValueError(f"unreadable Serato crate file: {f}")
+        kept, have = [], set()
+        for tag, value in records:
+            if tag == "otrk":
+                rel = next((v.decode("utf-16-be") for t, v in _tlv(value) if t == "ptrk"), "")
+                key = os.path.normcase(norm_path(rel if os.path.splitdrive(rel)[0] else f"{drive}\\{rel}"))
+                if key in gone:
+                    continue
+                have.add(key)
+            kept.append(_encode_tlv(tag, value))
+        if roots.get(drive) == root:
+            for rel in additions.get(drive, []):
+                if os.path.normcase(norm_path(f"{drive}\\{rel}")) not in have:
+                    kept.append(_encode_tlv("otrk", _encode_tlv("ptrk", rel.encode("utf-16-be"))))
+        new = b"".join(kept)
+        if new != old:
+            writes.append((drive, f, new))
+
+    backup = _backup_serato([(drive, f) for drive, f, _ in writes])
+    for _, f, data in writes:
+        _write_bytes_atomic(f, data)
+    return {"written": [str(f) for _, f, _ in writes], "skipped": skipped, "backup": str(backup) if backup else None}
 
 
 # ---------- Safe rekordbox writers ----------
