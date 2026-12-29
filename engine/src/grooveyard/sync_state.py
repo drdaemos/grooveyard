@@ -41,6 +41,15 @@ _DDL: tuple[str, ...] = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS crate_link_pushed (  -- tracks the app itself put in a linked playlist
+        link_id INTEGER NOT NULL REFERENCES crate_links(id) ON DELETE CASCADE,
+        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+        pushed_at REAL NOT NULL,
+        confirmed INTEGER NOT NULL DEFAULT 0,       -- 1 = the other side is known to have taken it
+        PRIMARY KEY (link_id, track_id)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS crate_removals (
         crate_id INTEGER NOT NULL REFERENCES crates(id) ON DELETE CASCADE,
         track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
@@ -312,6 +321,40 @@ def set_link_baseline(
                 "INSERT OR IGNORE INTO crate_link_baseline (link_id, track_id) VALUES (?, ?)",
                 ids,
             )
+
+
+# ---------- persistence: tracks the app put in a linked playlist ----------
+def pushed_tracks(link_id: int, conn: sqlite3.Connection | None = None) -> dict[int, tuple[float, bool]]:
+    """`{track_id: (pushed_at, confirmed)}` for the tracks the app wrote to `link_id`."""
+    c = conn or db.connect()
+    ensure_schema(c)
+    rows = c.execute("SELECT track_id, pushed_at, confirmed FROM crate_link_pushed WHERE link_id=?", (link_id,)).fetchall()
+    return {int(r[0]): (r[1], bool(r[2])) for r in rows}
+
+
+def record_push(link_id: int, added: Iterable[int], removed: Iterable[int], conn: sqlite3.Connection | None = None) -> None:
+    """Note what was just written to a linked playlist, so the next sync does not read it back as
+    a change made on the other side."""
+    now = time.time()
+    with _write_tx(conn) as c:
+        for tid in added:
+            c.execute(
+                "INSERT INTO crate_link_pushed (link_id, track_id, pushed_at) VALUES (?, ?, ?)"
+                " ON CONFLICT (link_id, track_id) DO UPDATE SET pushed_at=excluded.pushed_at, confirmed=0",
+                (link_id, tid, now),
+            )
+            c.execute("INSERT OR IGNORE INTO crate_link_baseline (link_id, track_id) VALUES (?, ?)", (link_id, tid))
+            c.execute("INSERT OR IGNORE INTO crate_link_tracks (link_id, track_id) VALUES (?, ?)", (link_id, tid))
+        for tid in removed:
+            for table in ("crate_link_pushed", "crate_link_baseline", "crate_link_tracks"):
+                c.execute(f"DELETE FROM {table} WHERE link_id=? AND track_id=?", (link_id, tid))
+
+
+def confirm_pushed(link_id: int, track_ids: Iterable[int], conn: sqlite3.Connection | None = None) -> None:
+    with _write_tx(conn) as c:
+        c.executemany(
+            "UPDATE crate_link_pushed SET confirmed=1 WHERE link_id=? AND track_id=?", [(link_id, t) for t in track_ids]
+        )
 
 
 # ---------- persistence: per-track field baseline ----------

@@ -25,6 +25,15 @@ On start, at most once a day, the database is copied to `backups` in that folder
 copies are kept. To restore one, close the app, delete `grooveyard.db`, `grooveyard.db-wal` and
 `grooveyard.db-shm`, and copy the backup in as `grooveyard.db`.
 
+## Two-way sync
+
+A crate's Spotify and Serato links are read-only until the arrow on the link is switched to both
+ways. "Create in Spotify" and "Create in Serato" make a new playlist or crate that syncs both ways.
+Sync then writes the crate's changes too. Serato only gets tracks that have a file, and has to be
+closed. Before each write its crate files are copied to `backups/serato` in the data folder. To
+restore one, close Serato and copy the files back into `_Serato_/Subcrates` on their drive (`C`
+stands for the one in the Music folder).
+
 ## Downloads
 
 "Download missing" in a crate fetches the tracks that have no file: from Soulseek first, then

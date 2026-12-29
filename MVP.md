@@ -8,8 +8,9 @@ that fit it, and the owner previews, explores and keeps them.
 ## In scope
 
 - Link playlists to crates: the owner logs in to Spotify in the app and picks from their Spotify
-  playlists, rekordbox playlists and Serato crates. Syncing pulls them all in. rekordbox and Serato
-  are read-only until DJ-app sync.
+  playlists, rekordbox playlists and Serato crates. Syncing pulls them all in. A Spotify or Serato
+  link can also sync both ways, per link, and a crate can be created in either from the app.
+  rekordbox is read-only until DJ-app sync.
 - Read the library from rekordbox and the music folders, and match crate tracks to local files.
 - Recommend for a crate from outside the library (Spotify radio, YouTube Music radio,
   cosine.club, Last.fm, ListenBrainz) and from inside it. Merge duplicates. Owned tracks the sources name are
@@ -27,7 +28,7 @@ that fit it, and the owner previews, explores and keeps them.
 
 ## Next, in order
 
-1. Two-way DJ-app sync: writing crates back to Serato and rekordbox.
+1. Two-way DJ-app sync: writing crates back to rekordbox, and track data to both.
 2. Suggest crates for a library track.
 3. More sources: tracklists, Reddit.
 4. Cross-streaming sync.
@@ -64,5 +65,9 @@ that fit it, and the owner previews, explores and keeps them.
   cosine.club fallbacks for unpreviewed tracks, and lazy Spotify URI resolution on keep/push.
 - Downloads run inside the engine: `aioslsk` for Soulseek (GPL-3.0, which matters if the app is ever
   distributed) and yt-dlp for YouTube.
+- Serato 4 and 5 keep crates in SQLite. The app writes the `.crate` files instead, which Serato
+  compares by hash on start and rewrites on exit, so Serato has to be closed. Each write is backed up.
+- Two-way sync compares both sides with the last synced state. Written tracks that never show up on
+  the other side count as a failed write and are written again, never as a removal.
 - Each source sits behind one interface and can fail without breaking the others.
 - Cache everything fetched. Sources are slow, rate-limited and sometimes down.

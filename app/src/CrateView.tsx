@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Add01Icon, ArrowRight01Icon, Cancel01Icon, Download01Icon, RefreshIcon, Search01Icon, SparklesIcon, StopIcon, Tick02Icon } from "@hugeicons/core-free-icons";
-import { api, isDownloading, SOURCE_LABEL, spotifyLink, waitForJob, type Crate, type Job, type Link, type Rec, type Track } from "./api";
+import { Add01Icon, ArrowDown01Icon, ArrowLeftRightIcon, ArrowRight01Icon, Cancel01Icon, Download01Icon, RefreshIcon, Search01Icon, SparklesIcon, StopIcon, Tick02Icon } from "@hugeicons/core-free-icons";
+import { api, isDownloading, SOURCE_LABEL, spotifyLink, waitForJob, type Crate, type Job, type Link, type Rec, type SourceKind, type Track, type Written } from "./api";
 import { SourcePicker, type Picked } from "./SourcePicker";
 import { TrackRow } from "./TrackList";
 import { CRATE_CHANGED } from "./Sidebar";
@@ -81,6 +81,19 @@ function Decide({ added, onKeep, onReject, onExplore }: { added: boolean; onKeep
 function failedSources(j: Job): string | null {
   const failed = (j.result as { failed_sources?: string[] } | null)?.failed_sources ?? [];
   return failed.length ? `No answer from ${failed.join(", ")}; suggestions come from the other sources.` : null;
+}
+
+/** What a sync wrote to the playlists that sync both ways, one line each. */
+function writtenLines(j: Job): string[] {
+  const written = (j.result as { written?: Written } | null)?.written ?? {};
+  return Object.entries(written).flatMap(([name, w]) => {
+    const parts = [
+      w.added && `${w.added} added`,
+      w.removed && `${w.removed} removed`,
+      w.left_out && `${w.left_out} left out (${name.startsWith("Serato") ? "no file yet" : "not found there"})`,
+    ].filter(Boolean);
+    return parts.length ? [`${name}: ${parts.join(", ")}`] : [];
+  });
 }
 
 function Explore({
@@ -254,6 +267,7 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
   const [crate, setCrate] = useState<Crate | null>(null);
   const [links, setLinks] = useState<Link[]>([]);
   const [picking, setPicking] = useState(false);
+  const [creating, setCreating] = useState(false);
   const [tracks, setTracks] = useState<Track[]>([]);
   const [tab, setTab] = useState<Tab>("outside");
   const [job, setJob] = useState<Job | null>(null);
@@ -316,7 +330,10 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
   const track = async (j: Job) => {
     setError(null);
     try {
-      setError(failedSources(await waitForJob(j, setJob)));
+      const done = await waitForJob(j, setJob);
+      setError(failedSources(done));
+      const lines = writtenLines(done);
+      if (lines.length) toast.success("Synced", { description: lines.join("\n"), descriptionClassName: "whitespace-pre-line", duration: 10000 });
     } catch (e) {
       setError(String(e));
     }
@@ -391,10 +408,47 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
     }
   };
 
+  const setTwoWay = async (l: Link) => {
+    const on = !l.two_way;
+    if (
+      on &&
+      !(await confirm({
+        title: `Sync “${l.name}” both ways?`,
+        body: `Each sync will add this crate's tracks to the ${SOURCE_LABEL[l.kind]} ${l.kind === "serato" ? "crate" : "playlist"}, and a removal on one side will also remove the track on the other. Tracks you removed from this crate earlier are removed there now.${l.kind === "serato" ? " Serato has to be closed." : ""}`,
+        action: "Sync both ways",
+        safe: true,
+      }))
+    )
+      return;
+    try {
+      const r = await api<{ job: Job | null }>(`/crates/${crateId}/links/${l.id}`, { method: "PATCH", json: { two_way: on } });
+      await loadCrate();
+      if (r.job) await track(r.job);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const createIn = async (kind: SourceKind) => {
+    setCreating(true);
+    setError(null);
+    try {
+      const r = await api<{ job: Job }>(`/crates/${crateId}/playlists`, { method: "POST", json: { kind } });
+      await loadCrate();
+      await track(r.job);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setCreating(false);
+    }
+  };
+
   const unlink = async (l: Link) => {
     const ok = await confirm({
       title: `Unlink “${l.name}”?`,
-      body: "Tracks that came only from it leave the crate. The playlist itself is untouched.",
+      body: l.two_way
+        ? "Its tracks stay in this crate. The playlist itself is untouched."
+        : "Tracks that came only from it leave the crate. The playlist itself is untouched.",
       action: "Unlink",
     });
     if (!ok) return;
@@ -457,6 +511,19 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
                   ) : (
                     <span>{l.name}</span>
                   )}
+                  {l.kind !== "rekordbox" && (
+                    <TipButton
+                      tip={l.two_way ? "Syncs both ways. Click to only read from it" : "Only read from. Click to sync both ways"}
+                      variant="ghost"
+                      size="icon-xs"
+                      className={cn("rounded-full", l.two_way ? "text-success hover:text-success" : "text-muted-foreground")}
+                      onClick={() => setTwoWay(l)}
+                      disabled={busy}
+                      aria-label={l.two_way ? "Syncs both ways" : "Only read from"}
+                    >
+                      <Icon icon={l.two_way ? ArrowLeftRightIcon : ArrowDown01Icon} />
+                    </TipButton>
+                  )}
                   <Button variant="ghost" size="icon-xs" className="rounded-full" onClick={() => unlink(l)} aria-label="Unlink">
                     <Icon icon={Cancel01Icon} />
                   </Button>
@@ -466,11 +533,20 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
             <Button variant="ghost" size="sm" className="text-primary" onClick={() => setPicking(true)}>
               <Icon icon={Add01Icon} /> Link a playlist
             </Button>
+            {(["spotify", "serato"] as const)
+              .filter((k) => !links.some((l) => l.kind === k) && (k !== "spotify" || loggedIn))
+              .map((k) => (
+                <Tip key={k} tip={`Make a ${SOURCE_LABEL[k]} ${k === "serato" ? "crate" : "playlist"} from this crate and keep both in sync`}>
+                  <Button variant="ghost" size="sm" className="text-primary" onClick={() => createIn(k)} disabled={busy || creating}>
+                    <Icon icon={Add01Icon} /> Create in {SOURCE_LABEL[k]}
+                  </Button>
+                </Tip>
+              ))}
           </div>
         </div>
         <div className="flex shrink-0 gap-2">
           {links.length > 0 && (
-            <Tip tip="Pull every linked playlist into the crate">
+            <Tip tip="Read every linked playlist, and update those that sync both ways">
               <Button variant="outline" size="lg" onClick={() => start(`/crates/${crateId}/sync`)} disabled={busy}>
                 <Icon icon={RefreshIcon} /> Sync
               </Button>

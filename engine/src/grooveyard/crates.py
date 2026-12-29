@@ -3,13 +3,15 @@
 A crate links any number of source playlists. Syncing pulls every linked playlist into the crate:
 tracks that appear in a source join it, tracks that left every source leave it. Tracks kept from
 recommendations or added by hand stay. Kept tracks go to the crate's first Spotify playlist.
-Writing to rekordbox and Serato comes with DJ-app sync (MVP.md); those links are read-only now.
+A Spotify or Serato link can also sync both ways: then a change on either side reaches the other,
+compared with what both held after the last sync. rekordbox links are read-only.
 """
 from __future__ import annotations
 
 import logging
 import os
 import re
+import threading
 import time
 
 from pathlib import Path
@@ -21,6 +23,10 @@ from .music import parse_version, same_song, same_version, version_key
 
 log = logging.getLogger(__name__)
 KINDS = ("spotify", "rekordbox", "serato")
+TWO_WAY_KINDS = ("spotify", "serato")
+SOURCE_NAMES = {"spotify": "Spotify", "rekordbox": "rekordbox", "serato": "Serato"}
+SPOTIFY_LAG = 600  # seconds in which a playlist may still be served without tracks just added
+_sync_locks: dict[int, threading.Lock] = {}
 
 
 def create(name: str, links: list[dict] | None = None) -> int:
@@ -50,8 +56,51 @@ def add_link(crate_id: int, kind: str, ref: str, name: str | None = None) -> int
     return int(row[0])
 
 
+def create_playlist(crate_id: int, kind: str) -> int:
+    """Make a playlist or crate named after the crate in the other tool, synced both ways. The next
+    sync fills it."""
+    crate = db.one("SELECT name FROM crates WHERE id=?", (crate_id,))
+    if not crate:
+        raise ValueError("no such crate")
+    if kind not in TWO_WAY_KINDS:
+        raise ValueError(f"cannot create a playlist in {kind}")
+    if kind == "spotify":
+        ref = spotify.create_playlist(crate["name"])
+    else:
+        ref = djapps.serato_stem(crate["name"])
+        if any(c["ref"].lower() == ref.lower() for c in djapps.serato_crates()):
+            raise ValueError(f"Serato already has a crate named “{crate['name']}”. Link it instead")
+        if djapps.is_serato_running():
+            raise ValueError("Serato is open. Close it and try again")
+    link_id = add_link(crate_id, kind, ref, crate["name"])
+    set_two_way(crate_id, link_id, True)
+    return link_id
+
+
+def set_two_way(crate_id: int, link_id: int, on: bool) -> None:
+    link = db.one("SELECT kind FROM crate_links WHERE id=? AND crate_id=?", (link_id, crate_id))
+    if not link:
+        raise ValueError("no such link")
+    if on and link["kind"] not in TWO_WAY_KINDS:
+        raise ValueError(f"{link['kind']} links are read-only")
+    conn = db.connect()
+    sync_state.ensure_schema(conn)
+    with db.tx(conn):
+        conn.execute("UPDATE crate_links SET two_way=? WHERE id=?", (int(on), link_id))
+        if not on:  # a read-only playlist feeds the crate with all it holds
+            conn.execute("DELETE FROM crate_link_pushed WHERE link_id=?", (link_id,))
+
+
 def remove_link(crate_id: int, link_id: int) -> None:
+    sync_state.ensure_schema(db.connect())
     with db.tx() as conn:
+        # Without this, tracks that came from a two-way playlist would leave the crate, and with it
+        # the other playlists that sync both ways.
+        conn.execute(
+            "UPDATE crate_tracks SET origin='manual' WHERE crate_id=? AND origin='linked' AND track_id IN"
+            " (SELECT lt.track_id FROM crate_link_tracks lt JOIN crate_links l ON l.id=lt.link_id WHERE l.id=? AND l.two_way=1)",
+            (crate_id, link_id),
+        )
         conn.execute("DELETE FROM crate_links WHERE id=? AND crate_id=?", (link_id, crate_id))
         _drop_orphans(conn, crate_id)
 
@@ -129,14 +178,20 @@ def _read_link(link: dict) -> list[int]:
         previews = spotify.playlist_previews(link["ref"]) if len(tracks) <= 100 else {}
         conn = db.connect()
         ids = []
+        uris = link["uris"] = {}  # an owned track may stand for several Spotify releases
         with db.tx(conn):
             for t in tracks:
                 if previews.get(t["spotify_uri"]):
                     t["preview_url"] = previews[t["spotify_uri"]]
                 ids.append(upsert_outside(t, conn))
-        return ids
+                uris.setdefault(ids[-1], []).append(t["spotify_uri"])
+        return list(dict.fromkeys(ids))
     if link["kind"] == "rekordbox":
         return djapps.rekordbox_tracks(link["ref"])
+    if link["two_way"] and not djapps.serato_paths(link["ref"]):
+        base = sync_state.get_link_baseline(link["id"])
+        if base <= sync_state.pushed_tracks(link["id"]).keys():
+            return []  # made by the app, and not in Serato (yet); _pull_two_way sorts out which
     ids, missing = djapps.serato_tracks(link["ref"])
     # Serato keeps a crate file per drive, so a disconnected drive looks like removed tracks.
     before = [r["track_id"] for r in db.rows("SELECT track_id FROM crate_link_tracks WHERE link_id=? ORDER BY position", (link["id"],))]
@@ -154,16 +209,150 @@ def _drop_orphans(conn, crate_id: int) -> None:
     """Linked tracks that no linked playlist holds any more leave the crate."""
     conn.execute(
         "DELETE FROM crate_tracks WHERE crate_id=? AND origin='linked' AND track_id NOT IN"
-        " (SELECT lt.track_id FROM crate_link_tracks lt JOIN crate_links l ON l.id=lt.link_id WHERE l.crate_id=?)",
+        " (SELECT lt.track_id FROM crate_link_tracks lt JOIN crate_links l ON l.id=lt.link_id WHERE l.crate_id=?"
+        "  AND NOT EXISTS (SELECT 1 FROM crate_link_pushed p WHERE p.link_id=lt.link_id AND p.track_id=lt.track_id))",
         (crate_id, crate_id),
     )
 
 
-def sync(crate_id: int, progress=lambda f, m: None, *, push_djapps: bool = False) -> dict:
-    """Pull every linked playlist into the crate, record link baselines, and push kept tracks to Spotify.
+def _pull_two_way(conn, crate_id: int, link: dict, ids: list[int], now: float) -> list[int]:
+    """Bring changes made in a two-way playlist into the crate: tracks removed there leave it, and
+    tracks added there again after a removal may come back. Returns the tracks the playlist holds."""
+    base = sync_state.get_link_baseline(link["id"], conn=conn)
+    pushed = sync_state.pushed_tracks(link["id"], conn=conn)
+    present = set(ids)
+    waiting = {t for t, (_, confirmed) in pushed.items() if not confirmed}
+    missing = waiting - present
+    if link["kind"] == "spotify":
+        late = {t for t in missing if now - pushed[t][0] < SPOTIFY_LAG}
+        ids, present, missing = ids + sorted(late), present | late, missing - late
+    if missing and not waiting & present:
+        # None of what the app wrote arrived. That is a write that did not take, not a removal.
+        base -= missing
+        with db.tx(conn):
+            sync_state.record_push(link["id"], [], missing, conn=conn)
+        link["note"] = "; ".join(filter(None, [
+            link.get("note"), f"{SOURCE_NAMES[link['kind']]} did not take the last {len(missing)} added tracks; adding them again"]))
+    if base and not ids:
+        raise RuntimeError("it came back empty, so nothing was changed. To empty the crate, remove its tracks here")
+    if link["kind"] != "serato" or link.get("written") != djapps.serato_fingerprint(link["ref"]):
+        sync_state.confirm_pushed(link["id"], waiting & present, conn=conn)
+    with db.tx(conn):
+        for tid in base - present:
+            conn.execute("DELETE FROM crate_tracks WHERE crate_id=? AND track_id=?", (crate_id, tid))
+            sync_state.record_removal(crate_id, tid, conn=conn)
+            sync_state.record_push(link["id"], [], [tid], conn=conn)
+        if link["synced_at"]:
+            # Spotify may still list a track for a while after its removal
+            settled = now - (SPOTIFY_LAG if link["kind"] == "spotify" else 0)
+            conn.executemany(
+                "DELETE FROM crate_removals WHERE crate_id=? AND track_id=? AND removed_at<?",
+                [(crate_id, tid, settled) for tid in present - base],
+            )
+    return ids
 
-    Linked rekordbox/Serato playlists stay read-only unless `push_djapps=True` (or `push_djapp_links`
-    is called explicitly).
+
+def _push_two_way(crate_id: int, link: dict, ids: list[int], progress=lambda m: None) -> dict:
+    """Write the crate's changes to a two-way playlist. `ids` is what the playlist holds now."""
+    rows = db.rows(
+        "SELECT t.id, t.artist, t.title, t.spotify_uri, t.image_url, t.preview_url, t.album, t.file_path"
+        " FROM crate_tracks ct JOIN tracks t ON t.id=ct.track_id WHERE ct.crate_id=?"
+        " ORDER BY COALESCE(ct.position, 2147483647), ct.added_at, ct.track_id",
+        (crate_id,),
+    )
+    in_crate, there = {r["id"] for r in rows}, set(ids)
+    add = [r for r in rows if r["id"] not in there]
+    remove = [t for t in ids if t not in in_crate]
+    if link["kind"] == "serato":
+        return _push_serato(link, add, remove)
+    return _push_spotify(crate_id, link, add, remove, progress)
+
+
+def _push_serato(link: dict, add: list[dict], remove: list[int]) -> dict:
+    files = {r["id"]: r["file_path"] for r in add if r["file_path"] and os.path.exists(r["file_path"])}
+    out = {"added": 0, "removed": 0, "left_out": len(add) - len(files)}
+    listed: dict[int, list[str]] = {}
+    known = djapps.library_files() if remove else {}
+    for p in djapps.serato_paths(link["ref"]) if remove else []:
+        listed.setdefault(known.get(os.path.normcase(p), 0), []).append(p)
+    gone = [t for t in remove if t in listed]  # the others are on a drive that is not connected
+    if not files and not gone and djapps.serato_has(link["ref"]):
+        return out
+    res = djapps.edit_serato_crate(link["ref"], list(files.values()), [p for t in gone for p in listed[t]])
+    skipped = set(res["skipped"])
+    added = [t for t, p in files.items() if p not in skipped]
+    conn = db.connect()
+    sync_state.ensure_schema(conn)
+    with db.tx(conn):
+        sync_state.record_push(link["id"], added, gone, conn=conn)
+        conn.execute("UPDATE crate_links SET written=? WHERE id=?", (djapps.serato_fingerprint(link["ref"]), link["id"]))
+    return {"added": len(added), "removed": len(gone), "left_out": out["left_out"] + len(skipped)}
+
+
+def _push_spotify(crate_id: int, link: dict, add: list[dict], remove: list[int], progress) -> dict:
+    out = {"added": 0, "removed": 0, "left_out": 0}
+    if not add and not remove:
+        return out
+    if not spotify.cookie():
+        raise spotify.SpotifyError("Log in to Spotify to write to this playlist")
+    conn = db.connect()
+    uris = link.get("uris") or {}
+    if remove:
+        own = {r["id"]: r["spotify_uri"] for t in remove for r in db.rows("SELECT id, spotify_uri FROM tracks WHERE id=?", (t,))}
+        spotify.remove_from_playlist(link["ref"], list({u for t in remove for u in [*uris.get(t, []), own.get(t)] if u}))
+        sync_state.record_push(link["id"], [], remove, conn=conn)
+        out["removed"] = len(remove)
+    there = {u for t, us in uris.items() if t not in set(remove) for u in us}
+    batch: list[tuple[int, str]] = []
+
+    def flush() -> None:
+        new = list(dict.fromkeys(u for _, u in batch if u not in there))
+        if new:
+            spotify.add_to_playlist(link["ref"], new)
+            there.update(new)
+        with db.tx(conn):
+            sync_state.record_push(link["id"], [t for t, _ in batch], [], conn=conn)
+            conn.executemany("UPDATE crate_tracks SET pushed=1 WHERE crate_id=? AND track_id=?", [(crate_id, t) for t, _ in batch])
+        out["added"] += len(new)
+        batch.clear()
+
+    sync_state.ensure_schema(conn)
+    for i, row in enumerate(add):
+        progress(f"looking up tracks on Spotify: {i + 1} of {len(add)}")
+        uri = _spotify_uri(row, conn)
+        if uri:
+            batch.append((row["id"], uri))
+        else:
+            out["left_out"] += 1
+        if len(batch) == 50:
+            flush()
+    if batch:
+        flush()
+    return out
+
+
+def sync(*args, **kwargs) -> dict:
+    """Sync one crate; see `_sync`. Two syncs of the same crate run one after the other."""
+    crate_id = args[0] if args else kwargs["crate_id"]
+    with _sync_locks.setdefault(crate_id, threading.Lock()):
+        return _sync(*args, **kwargs)
+
+
+def sync_all(progress=lambda f, m: None) -> dict:
+    """Sync every crate that has a linked playlist."""
+    todo = db.rows("SELECT id, name FROM crates WHERE id IN (SELECT crate_id FROM crate_links) ORDER BY name COLLATE NOCASE")
+    problems = []
+    for i, c in enumerate(todo):
+        sync(c["id"], lambda f, m: progress((i + f) / len(todo), f"{c['name']}: {m}"))
+        problems += [f"{c['name']}, {l['name']}: {l['error']}" for l in links(c["id"]) if l["error"]]
+    return {"crates": len(todo), "problems": problems}
+
+
+def _sync(crate_id: int, progress=lambda f, m: None, *, push_djapps: bool = False) -> dict:
+    """Pull every linked playlist into the crate, record link baselines, push kept tracks to Spotify,
+    and write the crate's changes to the playlists that sync both ways.
+
+    `push_djapps=True` overwrites every linked rekordbox and Serato playlist; the app does not use it.
     """
     if not db.one("SELECT id FROM crates WHERE id=?", (crate_id,)):
         raise ValueError("no such crate")
@@ -171,16 +360,21 @@ def sync(crate_id: int, progress=lambda f, m: None, *, push_djapps: bool = False
     all_links = links(crate_id)
     now = time.time()
     conn = db.connect()
-    removed = sync_state.removed_track_ids(crate_id, conn=conn)
+    sync_state.ensure_schema(conn)
+    held: dict[int, list[int]] = {}  # what each two-way playlist holds
     for i, link in enumerate(all_links):
-        progress(0.05 + 0.8 * i / max(len(all_links), 1), f"reading {link['kind']}: {link['name']}")
+        progress(0.05 + 0.5 * i / max(len(all_links), 1), f"reading {link['kind']}: {link['name']}")
         try:
             ids = _read_link(link)
+            if link["two_way"]:
+                ids = held[link["id"]] = _pull_two_way(conn, crate_id, link, ids, now)
         except Exception as e:  # noqa: BLE001  one source failing keeps the others syncing
             log.warning("sync of %s %s failed: %s", link["kind"], link["name"], e)
             conn.execute("UPDATE crate_links SET error=? WHERE id=?", (str(e)[:300], link["id"]))
             result["links"][link["name"]] = f"error: {e}"
             continue
+        removed = sync_state.removed_track_ids(crate_id, conn=conn)
+        pushed = sync_state.pushed_tracks(link["id"], conn=conn)
         with db.tx(conn):
             conn.execute("DELETE FROM crate_link_tracks WHERE link_id=?", (link["id"],))
             conn.executemany(
@@ -188,7 +382,7 @@ def sync(crate_id: int, progress=lambda f, m: None, *, push_djapps: bool = False
                 [(link["id"], tid, pos) for pos, tid in enumerate(ids)],
             )
             for pos, tid in enumerate(ids):
-                if tid in removed:
+                if tid in removed or tid in pushed:  # a pushed track came from the crate itself
                     continue
                 conn.execute(
                     "INSERT INTO crate_tracks (crate_id, track_id, origin, position, added_at) VALUES (?, ?, 'linked', ?, ?)"
@@ -202,6 +396,16 @@ def sync(crate_id: int, progress=lambda f, m: None, *, push_djapps: bool = False
     with db.tx(conn):
         _drop_orphans(conn, crate_id)
         conn.execute("UPDATE crates SET synced_at=? WHERE id=?", (now, crate_id))
+    result["written"] = {}
+    for i, link in enumerate(l for l in all_links if l["id"] in held):
+        at = 0.55 + 0.35 * i / len(held)
+        progress(at, f"writing {link['kind']}: {link['name']}")
+        try:
+            out = _push_two_way(crate_id, link, held[link["id"]], lambda m: progress(at, m))
+            result["written"][f"{SOURCE_NAMES[link['kind']]} “{link['name']}”"] = out
+        except Exception as e:  # noqa: BLE001  what was not written stays pending for the next sync
+            log.warning("writing %s %s failed: %s", link["kind"], link["name"], e)
+            conn.execute("UPDATE crate_links SET error=? WHERE id=?", (f"not updated: {e}"[:300], link["id"]))
     progress(0.9, "adding kept tracks to Spotify")
     try:
         result["pushed"] = push_pending(crate_id)
@@ -325,6 +529,28 @@ def _spotify_match_score(artist_a: str, title_a: str, artist_b: str, title_b: st
     return 0.0
 
 
+def _spotify_uri(p: dict, conn) -> str | None:
+    """The track's Spotify URI, searched for and stored when it is not known yet."""
+    if p["spotify_uri"]:
+        return p["spotify_uri"]
+    hit = discovery.resolve_spotify_uri(p["artist"], p["title"], spotify.search, _spotify_match_score)
+    if not hit or not hit.get("spotify_uri"):
+        return None
+    uri = hit["spotify_uri"]
+    with db.tx(conn):
+        owner = conn.execute("SELECT id FROM tracks WHERE spotify_uri=?", (uri,)).fetchone()
+        if owner is None or int(owner[0]) == int(p["id"]):
+            sets: dict[str, Any] = {"spotify_uri": uri, "updated_at": time.time()}
+            for field_name in ("image_url", "preview_url", "album"):
+                if not p.get(field_name) and hit.get(field_name):
+                    sets[field_name] = hit[field_name]
+            conn.execute(
+                f"UPDATE tracks SET {', '.join(f'{k}=?' for k in sets)} WHERE id=?",
+                (*sets.values(), p["id"]),
+            )
+    return uri
+
+
 def push_pending(crate_id: int) -> int | str:
     target = spotify_target(crate_id)
     pending = db.rows(
@@ -341,31 +567,22 @@ def push_pending(crate_id: int) -> int | str:
     to_push: list[tuple[int, str]] = []
     conn = db.connect()
     for p in pending:
-        uri = p["spotify_uri"]
+        uri = _spotify_uri(p, conn)
         if not uri:
-            hit = discovery.resolve_spotify_uri(p["artist"], p["title"], spotify.search, _spotify_match_score)
-            if not hit or not hit.get("spotify_uri"):
-                continue
-            uri = hit["spotify_uri"]
-            with db.tx(conn):
-                owner = conn.execute("SELECT id FROM tracks WHERE spotify_uri=?", (uri,)).fetchone()
-                if owner is None or int(owner[0]) == int(p["id"]):
-                    sets: dict[str, Any] = {"spotify_uri": uri, "updated_at": time.time()}
-                    for field_name in ("image_url", "preview_url", "album"):
-                        if not p.get(field_name) and hit.get(field_name):
-                            sets[field_name] = hit[field_name]
-                    conn.execute(
-                        f"UPDATE tracks SET {', '.join(f'{k}=?' for k in sets)} WHERE id=?",
-                        (*sets.values(), p["id"]),
-                    )
+            continue
         to_push.append((int(p["id"]), uri))
 
     if not to_push:
         return 0
 
+    sync_state.ensure_schema(conn)
     unique_uris = list(dict.fromkeys(uri for _, uri in to_push))
     spotify.add_to_playlist(target["ref"], unique_uris)
     with db.tx(conn):
+        if target["two_way"]:
+            sync_state.record_push(target["id"], [tid for tid, _ in to_push], [], conn=conn)
+            conn.executemany("UPDATE crate_tracks SET pushed=1 WHERE crate_id=? AND track_id=?", [(crate_id, tid) for tid, _ in to_push])
+            return len(to_push)
         for tid, _uri in to_push:
             conn.execute(
                 "UPDATE crate_tracks SET pushed=1, origin='linked' WHERE crate_id=? AND track_id=?", (crate_id, tid)
@@ -422,10 +639,10 @@ def remove_track(crate_id: int, track_id: int) -> dict:
     """Take a track out of the crate and keep it out on later syncs via a crate removal tombstone.
 
     Does NOT write a taste `'reject'` into `decisions`. Removed from linked Spotify playlists too
-    when logged in; DJ-app playlists are updated when `push_djapp_links` is run.
+    when logged in; Serato crates that sync both ways follow on the next sync.
     """
     on_spotify = db.rows(
-        "SELECT l.ref FROM crate_link_tracks lt JOIN crate_links l ON l.id=lt.link_id"
+        "SELECT l.id, l.ref FROM crate_link_tracks lt JOIN crate_links l ON l.id=lt.link_id"
         " WHERE l.crate_id=? AND l.kind='spotify' AND lt.track_id=?",
         (crate_id, track_id),
     )
@@ -435,6 +652,7 @@ def remove_track(crate_id: int, track_id: int) -> dict:
         if spotify.cookie():
             for link in on_spotify:
                 spotify.remove_from_playlist(link["ref"], [uri])
+                sync_state.record_push(link["id"], [], [track_id])
                 result["removed_on_spotify"] += 1
         else:
             result["note"] = "Still on the Spotify playlist: log in to remove it there too"
