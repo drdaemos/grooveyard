@@ -305,7 +305,7 @@ export function PhraseBar({ phrasing, time, duration, onSeek }: PhraseBarProps) 
         )}
 
         {phrasing.refining && (
-          <span className="pointer-events-none absolute top-0 right-0 animate-pulse text-[10px] leading-none text-muted-foreground">
+          <span className="pointer-events-none absolute top-0 right-0 animate-pulse rounded-sm bg-sidebar px-1 py-0.5 text-[10px] leading-none text-muted-foreground">
             Finding sections…
           </span>
         )}
