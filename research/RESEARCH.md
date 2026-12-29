@@ -66,7 +66,7 @@ shares the style for 73% with `power=1` and 92% with `power=2`.
 | On 33 pop songs from the library that are in Harmonix, section starts within 0.5 s (F1): old loudness-based detector 0.31, rekordbox's phrases 0.34, All-In-One 0.65. Likely flattering: some of these songs were in its training data | tested |
 | Club tracks: 0.835 within 0.5 s on Raveform, reported by its authors. No library file matches the Raveform tracks, so this is unchecked here | read |
 | The model's own club-or-pop output is right on all 33 pop songs. Comparing how sure the two label sets are gets 2 wrong | tested, pop only |
-| It needs Demucs stems. 41 to 46 s per song on the owner's PC (Ryzen 7 7800X3D, CPU-only PyTorch) | tested |
+| It needs Demucs stems. On the owner's PC: 7 to 9 s per song on the RTX 5070 Ti, 41 to 46 s on the Ryzen 7 7800X3D. Same sections on 5 songs | tested |
 | madmom's beat decoder used 7 GB and 43 s on a 6.5-minute track. The engine's version gives the same path in 4 s with under 0.1 GB | tested |
 | EDMFormer has club labels too, but needs about 1.7 GB of weights | read |
 | No public service with section data per track was found. rekordbox keeps phrases in its analysis files | read |
