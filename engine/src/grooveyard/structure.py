@@ -2,7 +2,7 @@
 
 The model is All-In-One (Kim & Nam) with the weights its authors trained on two hand-marked sets:
 Raveform (1,423 club tracks) and Harmonix (912 pop songs). It names sections in both vocabularies,
-club (build, drop, breakdown) and song (verse, chorus, bridge); the one it is surer of is shown.
+club (build, drop, breakdown) and song (verse, chorus, bridge), and says which kind the track is.
 It listens to separated stems, so each track first goes through Demucs, which takes most of the time.
 """
 from __future__ import annotations
@@ -211,19 +211,13 @@ def _snap(t: float, downbeats: np.ndarray, beat_s: float) -> float:
     return nearest if abs(nearest - t) <= MAX_SNAP_BEATS * beat_s else t
 
 
-def _name(prob: np.ndarray, names: tuple, edges: list[float]) -> tuple[list[str], float]:
-    """App label per section, and how sure the model is over the whole track (0 to 1)."""
-    labels, sure, total = [], 0.0, 0.0
+def _name(prob: np.ndarray, names: tuple, edges: list[float]) -> list[str]:
+    """App label per section."""
+    labels = []
     for a, b in zip(edges, edges[1:]):
         frames = prob[:, int(a * FPS): max(int(b * FPS), int(a * FPS) + 1)]
-        if not frames.shape[1]:
-            labels.append("outro")
-            continue
-        mean = frames.mean(axis=1)
-        labels.append(names[int(mean.argmax())][1])
-        sure += float(mean.max()) * (b - a)
-        total += b - a
-    return labels, sure / total if total else 0.0
+        labels.append(names[int(frames.mean(axis=1).argmax())][1] if frames.shape[1] else "outro")
+    return labels
 
 
 def decode(act: dict[str, np.ndarray], duration_s: float, *, min_prob: float = MIN_PROB,
@@ -235,15 +229,13 @@ def decode(act: dict[str, np.ndarray], duration_s: float, *, min_prob: float = M
     edge = 2.0  # the first beat and the final fade are not sections of their own
     times = sorted({round(t, 2) for t in times if edge < t < duration_s - edge})
     edges = [0.0, *times, round(duration_s, 2)]
-    club, club_sure = _name(act["club"], CLUB, edges)
-    song, song_sure = _name(act["song"], SONG, edges)
+    labels = _name(act["club"], CLUB, edges) if act["club_prob"] >= 0.5 else _name(act["song"], SONG, edges)
     segments = []
-    for a, b, label in zip(edges, edges[1:], song if song_sure > club_sure else club):
+    for a, b, label in zip(edges, edges[1:], labels):
         lines = downbeats[(downbeats >= a - 0.05) & (downbeats < b - 0.05)]
         segments.append({"start_s": a, "end_s": b, "label": label, "bars": len(lines),
                          "phrases": [round(float(t), 2) for t in lines[PHRASE_BARS::PHRASE_BARS]]})
-    return {"bpm": round(60.0 / beat_s, 2) if beat_s else None, "segments": segments,
-            "club_sure": round(club_sure, 3), "song_sure": round(song_sure, 3)}
+    return {"bpm": round(60.0 / beat_s, 2) if beat_s else None, "segments": segments}
 
 
 def available() -> bool:

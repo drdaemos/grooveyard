@@ -206,7 +206,7 @@ def main():
                 s = best(marks, structure.decode(act, dur, min_prob=th, min_gap_s=gap)["segments"], dur)
                 row[f"sweep_{th}_{gap}"] = round(float(s["hr05"]), 3)
         d = structure.decode(act, dur); conf = d["bpm"]
-        row.update(club_sure=d["club_sure"], song_sure=d["song_sure"], club_prob=round(float(act["club_prob"]), 3))
+        row.update(club_prob=round(float(act["club_prob"]), 3))
         row["bpm_ok"] = bool(conf and abs(conf / t["average_bpm"] - 1) < 0.02)
         rows.append(row)
         print(f"{name[:46]:46} fold {t['fold']} old {row['old_hr05']:.2f} new {row['new_hr05']:.2f} {t_new:.0f}s", flush=True)

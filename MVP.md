@@ -18,8 +18,8 @@ that fit it, and the owner previews, explores and keeps them.
   sibling-crate feedback, crate tempo distribution, and source agreement (no crate-level key
   penalty). Single-track Explore ranks by mix-next compatibility (sound, smooth Camelot key, tight
   tempo).
-- Preview any recommendation and explore from it. Owned full tracks show on-demand, cached internal
-  phrasing sections on the player waveform.
+- Preview any recommendation and explore from it. Owned full tracks show their
+  sections, bar counts and 8-bar marks on the player waveform. They are found on first play and cached.
 - Download crate tracks that have no file, from Soulseek first, then YouTube, on request.
 - Keep or reject. Rejects are remembered. Kept outside tracks go to the linked Spotify playlist,
   and kept library tracks go into the crate.
@@ -58,7 +58,8 @@ that fit it, and the owner previews, explores and keeps them.
   multi-copy `track_files` for quality upgrades, and explicit sync baselines (`crate_removals`,
   `crate_link_baseline`, `track_sync_baseline`, `sync_conflicts`) separate from taste `decisions`.
 - Sound, descriptor, tempo, key and phrasing analysis: Discogs-EffNet + acoustic descriptors (and
-  optional Essentia ONNX heads), deeprhythm, S-KEY, and fast CPU DSP phrasing cached on demand.
+  optional Essentia ONNX heads), deeprhythm, S-KEY. Sections: a quick
+  loudness-based guess first, then All-In-One on Demucs stems in the background.
 - Discovery uses PAM k-medoids seeds that move through the crate run by run, per-source candidate quotas, YouTube audio excerpt /
   cosine.club fallbacks for unpreviewed tracks, and lazy Spotify URI resolution on keep/push.
 - Downloads run inside the engine: `aioslsk` for Soulseek (GPL-3.0, which matters if the app is ever
