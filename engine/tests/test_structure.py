@@ -9,7 +9,7 @@ from test_phrasing import _make_structured_track
 from grooveyard import db, phrasing, structure
 
 
-def _act(duration_s: float, cuts: dict[float, float], labels: list[tuple[float, str]], bpm: float = 120.0) -> dict:
+def _act(duration_s: float, cuts: dict[float, float], labels: list[tuple[float, str]], club: float = 1.0, bpm: float = 120.0) -> dict:
     n = int(duration_s * structure.FPS)
     section = np.zeros(n)
     for t, p in cuts.items():
@@ -22,7 +22,7 @@ def _act(duration_s: float, cuts: dict[float, float], labels: list[tuple[float, 
             for (a, name), b in zip(labels, [t for t, _ in labels[1:]] + [duration_s]):
                 out[key][order.index(name), int(a * structure.FPS): int(b * structure.FPS)] = 1.0
     beats = np.arange(0, duration_s, 60 / bpm)
-    return {"section": section, **out, "beats": beats, "downbeats": beats[::4]}
+    return {"section": section, **out, "club_prob": club, "beats": beats, "downbeats": beats[::4]}
 
 
 def test_decode_labels_counts_bars_and_marks_phrases():
@@ -35,7 +35,7 @@ def test_decode_labels_counts_bars_and_marks_phrases():
 
 
 def test_pop_songs_get_song_names():
-    act = _act(90, {30: 0.6, 60: 0.8}, [(0, "intro"), (30, "verse"), (60, "chorus")])
+    act = _act(90, {30: 0.6, 60: 0.8}, [(0, "intro"), (30, "verse"), (60, "chorus")], club=0.1)
     assert [s["label"] for s in structure.decode(act, 90.0)["segments"]] == ["intro", "verse", "chorus"]
 
 
