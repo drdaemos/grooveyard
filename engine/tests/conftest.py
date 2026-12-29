@@ -10,6 +10,9 @@ def data_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("GROOVEYARD_ENV_FILE", str(tmp_path / "none.env"))
     for name in ("SPOTIFY_COOKIE", "COSINE_CLUB_API_KEY", "LASTFM_API_KEY", "SOULSEEK_USERNAME", "SOULSEEK_PASSWORD", "YOUTUBE_COOKIES"):
         monkeypatch.delenv(name, raising=False)
+    from grooveyard import structure
+
+    monkeypatch.setattr(structure, "available", lambda: False)  # no model downloads in tests
     yield tmp_path
     from grooveyard import db
 

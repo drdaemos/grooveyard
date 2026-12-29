@@ -55,6 +55,21 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     return () => ctrl.abort();
   }, [current?.id, current?.owned]);
 
+  // The quick sections show first; the model's replace them when it is done.
+  useEffect(() => {
+    if (!current || !phrasing?.refining) return;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => {
+      api<TrackPhrasing>(`/tracks/${current.id}/phrasing`, { signal: ctrl.signal })
+        .then((data) => !ctrl.signal.aborted && setPhrasing(data))
+        .catch(() => !ctrl.signal.aborted && setPhrasing((p) => p && { ...p, refining: false }));
+    }, 3000);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [current?.id, phrasing]);
+
   useEffect(() => {
     if (audio.current) {
       audio.current.volume = volume;

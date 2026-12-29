@@ -16,6 +16,7 @@ const PHRASE_STYLES: Record<string, PhraseStyle> = {
   build: { short: "Build", full: "Build", color: "#f59e0b", text: "#fde68a" },
   drop: { short: "Drop", full: "Drop", color: "#f43f5e", text: "#fecdd3" },
   breakdown: { short: "Break", full: "Breakdown", color: "#2dd4bf", text: "#99f6e4" },
+  cooldown: { short: "Cool", full: "Cooldown", color: "#a3e635", text: "#d9f99d" },
   outro: { short: "Outro", full: "Outro", color: "#94a3b8", text: "#e2e8f0" },
 };
 
@@ -203,6 +204,7 @@ export function PhraseBar({ phrasing, time, duration, onSeek }: PhraseBarProps) 
               </span>
               <span className="text-muted-foreground">
                 · {formatPhraseTime(hoverSegment.start_s)}–{formatPhraseTime(hoverSegment.end_s)}
+                {hoverSegment.bars ? ` · ${hoverSegment.bars} bars` : ""}
               </span>
               <span className="text-muted-foreground/75">({formatPhraseTime(hoverTime)})</span>
             </span>
@@ -278,6 +280,13 @@ export function PhraseBar({ phrasing, time, duration, onSeek }: PhraseBarProps) 
                     boxShadow: isActive ? `inset 0 2px 0 ${meta.color}` : `inset 0 1.5px 0 ${meta.color}99`,
                   }}
                 >
+                  {seg.phrases?.map((t) => (
+                    <span
+                      key={t}
+                      className="absolute bottom-0 h-1 w-px bg-foreground/40"
+                      style={{ left: `${((t - seg.start_s) / segDur) * 100}%` }}
+                    />
+                  ))}
                   {showLabel && (
                     <span
                       className="truncate px-1 text-[10px] leading-none font-medium tracking-tight"
@@ -290,6 +299,12 @@ export function PhraseBar({ phrasing, time, duration, onSeek }: PhraseBarProps) 
               );
             })}
           </div>
+        )}
+
+        {phrasing.refining && (
+          <span className="pointer-events-none absolute top-0 right-0 animate-pulse text-[10px] leading-none text-muted-foreground">
+            Finding sections…
+          </span>
         )}
 
         {/* Hover hairline */}

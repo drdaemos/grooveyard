@@ -1,8 +1,8 @@
 """Fast CPU waveform & structural phrasing analysis for preview listening.
 
-Computes a downsampled amplitude envelope (`peaks`) and DJ-oriented structural
-sections (`intro`, `verse`, `build`, `drop`, `breakdown`, `outro`) using
-librosa + scipy + numpy, cached lazily in SQLite (`track_phrasing`).
+Computes a downsampled amplitude envelope (`peaks`) and a quick guess of the sections within
+seconds. The trained model in `structure` then replaces the guess in the background. Results are
+cached in SQLite (`track_phrasing`).
 """
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 import time
 import warnings
 from pathlib import Path
@@ -18,7 +19,7 @@ from typing import Any
 import numpy as np
 from scipy import ndimage, signal
 
-from . import audio, config, db, discovery, recommend
+from . import audio, config, db, discovery, recommend, structure
 
 log = logging.getLogger(__name__)
 warnings.filterwarnings("ignore", module="librosa")
@@ -401,6 +402,67 @@ def analyse_audio(path: str | Path, *, is_preview: bool = False) -> dict[str, An
     }
 
 
+_queue: list[tuple[int, str]] = []  # tracks waiting for the model; the last one asked for goes first
+_running: int | None = None
+_failed: set[int] = set()  # not tried again until the engine restarts
+_worker: threading.Thread | None = None
+_queue_lock = threading.Lock()
+
+
+def _refine(track_id: int, path: str) -> None:
+    """Replace the quick sections of a track with the model's."""
+    conn = db.connect()
+    row = conn.execute("SELECT duration_s, peaks, source FROM track_phrasing WHERE track_id=?", (track_id,)).fetchone()
+    if row is None or row["source"] == "model":
+        return
+    duration_s, peaks = float(row["duration_s"]), json.loads(row["peaks"])
+    segments = structure.analyse(path, duration_s)["segments"]
+    for s in segments:
+        a = int(s["start_s"] / duration_s * len(peaks))
+        s["energy"] = round(float(np.mean(peaks[a: max(int(s["end_s"] / duration_s * len(peaks)), a + 1)] or [0.0])), 3)
+    conn.execute(
+        "UPDATE track_phrasing SET segments=?, source='model', analysed_at=? WHERE track_id=?",
+        (json.dumps(segments), time.time(), track_id),
+    )
+
+
+def _work() -> None:
+    global _running, _worker
+    while True:
+        with _queue_lock:
+            if not _queue:
+                _running = _worker = None
+                return
+            track_id, path = _queue.pop()
+            _running = track_id
+        try:
+            _refine(track_id, path)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("section model failed for track %s: %s", track_id, exc)
+            _failed.add(track_id)
+
+
+def _request_refine(track_id: int, path: str) -> bool:
+    """Queue a track for the model. False when the model can't run for it."""
+    global _worker
+    if not structure.available():
+        return False
+    with _queue_lock:
+        if track_id in _failed:
+            return False
+        if _running != track_id:
+            _queue[:] = [q for q in _queue if q[0] != track_id] + [(track_id, path)]
+        if _worker is None:
+            _worker = threading.Thread(target=_work, name="sections", daemon=True)
+            _worker.start()
+    return True
+
+
+def _with_refine(track_id: int, result: dict[str, Any], path: str | None) -> dict[str, Any]:
+    wants = path is not None and not result["is_preview"] and result["source"] != "model"
+    return {**result, "refining": bool(wants and _request_refine(track_id, path))}
+
+
 def get_or_analyse(track_id: int, *, force: bool = False) -> dict[str, Any]:
     """Return cached phrasing for `track_id`, computing and storing it on demand."""
     conn = db.connect()
@@ -418,13 +480,13 @@ def get_or_analyse(track_id: int, *, force: bool = False) -> dict[str, Any]:
             (track_id,),
         ).fetchone()
         if cached is not None and not (bool(cached["is_preview"]) and has_local):
-            return {
+            return _with_refine(track_id, {
                 "duration_s": float(cached["duration_s"]),
                 "peaks": json.loads(cached["peaks"]),
                 "segments": json.loads(cached["segments"]),
                 "is_preview": bool(cached["is_preview"]),
                 "source": str(cached["source"]),
-            }
+            }, t["file_path"] if has_local else None)
 
     if has_local:
         path: str | Path | None = t["file_path"]
@@ -459,7 +521,7 @@ def get_or_analyse(track_id: int, *, force: bool = False) -> dict[str, Any]:
             time.time(),
         ),
     )
-    return result
+    return _with_refine(track_id, result, t["file_path"] if has_local else None)
 
 
 # Rekordbox PSSI (mood, kind) -> DJ phrase label mapping for optional benchmarking.

@@ -7,6 +7,7 @@ through Demucs, which takes most of the time.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import logging
 import threading
 from pathlib import Path
@@ -32,6 +33,7 @@ APP_LABELS = {"start": "intro", "altintro": "intro", "intro": "intro", "buildup"
               "breakdown": "breakdown", "bridge": "breakdown", "cooldown": "cooldown",
               "outro": "outro", "altoutro": "outro", "end": "outro"}
 
+PHRASE_BARS = 8     # phrase marks inside a section, counted from its start
 MIN_PROB = 0.10     # boundary probability needed for a cut
 MIN_GAP_S = 6.0     # strongest boundary wins within this distance
 MAX_SNAP_BEATS = 1.0  # a cut this close to a bar line moves onto it
@@ -150,9 +152,14 @@ def decode(act: dict[str, np.ndarray], duration_s: float, *, min_prob: float = M
     for a, b in zip(edges, edges[1:]):
         frames = label[:, int(a * FPS): max(int(b * FPS), int(a * FPS) + 1)]
         name = MODEL_LABELS[int(frames.mean(axis=1).argmax())] if frames.shape[1] else "end"
-        bars = int(np.sum((downbeats >= a - 0.05) & (downbeats < b - 0.05)))
-        segments.append({"start_s": a, "end_s": b, "label": APP_LABELS[name], "bars": bars})
+        lines = downbeats[(downbeats >= a - 0.05) & (downbeats < b - 0.05)]
+        segments.append({"start_s": a, "end_s": b, "label": APP_LABELS[name], "bars": len(lines),
+                         "phrases": [round(float(t), 2) for t in lines[PHRASE_BARS::PHRASE_BARS]]})
     return {"bpm": round(60.0 / beat_s, 2) if beat_s else None, "segments": segments}
+
+
+def available() -> bool:
+    return all(importlib.util.find_spec(m) for m in ("allin1_infer", "demucs_infer", "madmom_infer"))
 
 
 def analyse(path: str | Path, duration_s: float) -> dict[str, Any]:
