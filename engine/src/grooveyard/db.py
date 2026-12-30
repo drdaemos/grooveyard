@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS crate_links (   -- playlists from other tools that fe
     name TEXT NOT NULL,
     synced_at REAL, error TEXT,
     two_way INTEGER NOT NULL DEFAULT 0, -- 1 = sync also writes the crate's changes to the playlist
+    read_only INTEGER NOT NULL DEFAULT 0, -- 1 = the owner chose to only read it; 0 with two_way=0 = not asked yet
     written TEXT,                      -- fingerprint of the Serato crate files as last written here
     UNIQUE (crate_id, kind, ref)
 );
@@ -221,6 +222,8 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     link_cols = {r["name"] for r in conn.execute("PRAGMA table_info(crate_links)").fetchall()}
     if "two_way" not in link_cols:
         conn.execute("ALTER TABLE crate_links ADD COLUMN two_way INTEGER NOT NULL DEFAULT 0")
+    if "read_only" not in link_cols:
+        conn.execute("ALTER TABLE crate_links ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0")
     if "written" not in link_cols:
         conn.execute("ALTER TABLE crate_links ADD COLUMN written TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS tracks_composition_key ON tracks(composition_key)")

@@ -27,8 +27,8 @@ copies are kept. To restore one, close the app, delete `grooveyard.db`, `groovey
 
 ## Two-way sync
 
-A crate's Spotify and Serato links are read-only until the arrow on the link is switched to both
-ways. "Create in Spotify" and "Create in Serato" make a new playlist or crate that syncs both ways.
+Sync asks once whether it may write to a crate's Spotify and Serato links; until then they are only
+read. The label on each link shows the choice and changes it. "Create in Spotify" and "Create in Serato" make a new playlist or crate that syncs both ways.
 Sync then writes the crate's changes too. Serato only gets tracks that have a file, and has to be
 closed. Before each write its crate files are copied to `backups/serato` in the data folder. To
 restore one, close Serato and copy the files back into `_Serato_/Subcrates` on their drive (`C`
