@@ -28,7 +28,9 @@ SERVER = ("server.slsknet.org", 2242)
 PORTS = range(50300, 50310)  # the first free one takes incoming connections from other users
 SEARCHES, SEARCH_WINDOW_S = 34, 220  # more than this gets an account banned for 30 minutes
 SEARCH_WAIT_S = 10
-START_WAIT_S = 45  # how long another user's queue may hold a file before the next one is tried
+START_WAIT_S = 45  # how long to stay in another user's queue
+NEXT_S = 6  # without a start by then, the next user is asked as well
+AT_ONCE = 3  # users asked for the same track at a time
 STALL_S = 30
 IDLE_S = 300
 RETRY_S = 300
@@ -41,7 +43,7 @@ class SoulseekError(RuntimeError):
 
 
 class TransferFailed(RuntimeError):
-    """One file could not be fetched from one user."""
+    """No user sent the file."""
 
 
 class Cancelled(Exception):
@@ -296,44 +298,76 @@ def _files(results: list) -> list[RemoteFile]:
     return out
 
 
-async def _download(f: RemoteFile, progress: Progress, cancel: threading.Event) -> Path:
+@dataclass
+class _Attempt:
+    transfer: Any
+    added: float
+    changed: float
+    received: int = 0
+
+
+async def _drop(client: Any, attempt: _Attempt, keep_file: bool = False) -> None:
+    path = attempt.transfer.local_path
+    try:
+        await client.transfers.remove(attempt.transfer)
+    except Exception:  # noqa: BLE001
+        log.debug("could not drop a transfer", exc_info=True)
+    if path and not keep_file:
+        Path(path).unlink(missing_ok=True)
+
+
+async def _download(files: list[RemoteFile], progress: Progress, cancel: threading.Event) -> tuple[Path, RemoteFile]:
+    """Ask the users in order, adding the next one while nobody sends. The first to send wins."""
     from aioslsk.transfer.state import TransferState
 
     State = TransferState.State
+    waiting = deque(files)
+    active: dict[RemoteFile, _Attempt] = {}
+    done: RemoteFile | None = None
+    problem = "nobody offered the file"
     async with _Using() as client:
-        transfer = await client.transfers.download(f.username, f.path)
-        done = False
         try:
-            started = last_change = time.monotonic()
-            last_bytes = 0
+            last_added = 0.0
             progress(0.0, "waiting for a Soulseek user")
-            while True:
+            while waiting or active:
+                now = time.monotonic()
+                sending = any(a.received for a in active.values())
+                if waiting and not sending and (not active or (len(active) < AT_ONCE and now - last_added >= NEXT_S)):
+                    f = waiting.popleft()
+                    active[f] = _Attempt(await client.transfers.download(f.username, f.path), now, now)
+                    last_added = now
                 await _pause(0.3, cancel)
                 if client.session is None:
                     raise SoulseekError("The Soulseek connection was lost")
-                state, now = transfer.state.VALUE, time.monotonic()
-                if transfer.filesize is not None and transfer.filesize != f.size:
-                    raise TransferFailed("the file is not the one that was offered")
-                if state == State.COMPLETE and transfer.local_path:
-                    done = True
-                    return Path(transfer.local_path)
-                if state in (State.FAILED, State.ABORTED):
-                    raise TransferFailed(transfer.fail_reason or "the other user refused")
-                if transfer.bytes_transfered != last_bytes:
-                    last_bytes, last_change = transfer.bytes_transfered, now
-                    progress(last_bytes / max(f.size, 1), "downloading from Soulseek")
-                if last_bytes == 0 and now - started > START_WAIT_S:
-                    raise TransferFailed("the other user did not start the transfer")
-                if last_bytes and now - last_change > STALL_S:
-                    raise TransferFailed("the transfer stopped")
+                now = time.monotonic()
+                for f, a in list(active.items()):
+                    t, failed = a.transfer, None
+                    state = t.state.VALUE
+                    if t.bytes_transfered != a.received:
+                        a.received, a.changed = t.bytes_transfered, now
+                    if t.filesize is not None and t.filesize != f.size:
+                        failed = "the file is not the one that was offered"
+                    elif state == State.COMPLETE and t.local_path:
+                        done = f
+                        return Path(t.local_path), f
+                    elif state in (State.FAILED, State.ABORTED):
+                        failed = t.fail_reason or "the other user refused"
+                    elif not a.received and now - a.added > START_WAIT_S:
+                        failed = "the other user did not start the transfer"
+                    elif a.received and now - a.changed > STALL_S:
+                        failed = "the transfer stopped"
+                    if failed:
+                        problem = failed
+                        await _drop(client, active.pop(f))
+                if started := [f for f, a in active.items() if a.received]:
+                    best = max(started, key=lambda f: active[f].received)
+                    progress(active[best].received / max(best.size, 1), "downloading from Soulseek")
+                    for f in [f for f in active if f is not best]:
+                        await _drop(client, active.pop(f))
+            raise TransferFailed(problem)
         finally:
-            path = transfer.local_path
-            try:
-                await client.transfers.remove(transfer)
-            except Exception:  # noqa: BLE001
-                log.debug("could not drop a finished transfer", exc_info=True)
-            if not done and path:
-                Path(path).unlink(missing_ok=True)
+            for f, a in active.items():
+                await _drop(client, a, keep_file=f is done)
 
 
 # ---------- public ----------
@@ -343,9 +377,10 @@ def search(query: str, enough: Callable[[list[RemoteFile]], bool] = lambda _: Fa
     return _call(_search(query, enough, progress, cancel or threading.Event()))
 
 
-def download(f: RemoteFile, progress: Progress = lambda f, m: None, cancel: threading.Event | None = None) -> Path:
-    """Fetch one file into the download cache."""
-    return _call(_download(f, progress, cancel or threading.Event()))
+def download(files: list[RemoteFile], progress: Progress = lambda f, m: None,
+             cancel: threading.Event | None = None) -> tuple[Path, RemoteFile]:
+    """Fetch one of these files into the download cache, whichever user sends first."""
+    return _call(_download(files, progress, cancel or threading.Event()))
 
 
 def reset() -> None:

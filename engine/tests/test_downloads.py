@@ -66,13 +66,68 @@ def test_rank_prefers_the_standard_then_free_slots():
         remote(p + ".exe", "bad"),
         remote(p + ".mp3", "sized", bitrate=None, duration=200, size=8_100_000, speed=1),
     ]
-    assert [f.username for f in downloads.rank(T, files)] == ["good", "sized", "busy", "low"]
-    assert [f.username for f in downloads.rank(T, files, standard_only=True)] == ["good", "sized", "busy"]
+    fits = lambda f: downloads.matches_path(T, f.path, f.duration_s)  # noqa: E731
+    assert [f.username for f in downloads.rank(files, fits)] == ["good", "sized", "busy", "low"]
+    assert [f.username for f in downloads.rank(files, fits, standard_only=True)] == ["good", "sized", "busy"]
 
 
 def test_queries_hold_only_certain_words():
     assert downloads.queries(track(artist="Beyoncé feat. X", title="Don't Stop (Radio Edit)")) == ["beyoncé don t stop", "beyonce don t stop", "don t stop"]
     assert downloads.queries(track(title="Night Song (DJ X Remix)")) == ["some artist night song dj x"]
+
+
+# ---------- Russian names ----------
+def test_russian_queries_keep_their_letters():
+    q = downloads.queries
+    assert q(track(artist="Akula", title="Кислотный DJ"), ["Акула"]) == ["акула кислотный dj", "кислотный dj"]
+    assert q(track(artist="X", title="Всё моё (feat. Y)")) == ["x все мое", "все мое", "всё моё"]
+    assert q(track(artist="Vintage", title="Роман (DJ Kapler Radio Remix)"), ["Винтаж"])[0] == "винтаж роман dj kapler"
+
+
+@pytest.mark.parametrize("artist, title, path, ok", [
+    ("Virus", "Ты меня не ищи", r"x\Вирус - Ты меня не ищи.mp3", True),
+    ("Gosti iz Budushchego", "Лучшее в тебе", r"x\Гости Из Будущего\03. Лучшее в тебе.mp3", True),
+    ("MakSim", "Трудный возраст", r"x\МакSим - Трудный возраст.mp3", True),
+    ("MakSim", "Трудный возраст", r"x\Maksim - Trudny Vozrast.mp3", True),
+    ("Alla Pugacheva, Sofia Rotaru", "Нас не догонят", r"x\Алла Пугачёва - Нас не догонят.mp3", True),
+    ("Elena Temnikova", "Вдох", r"x\Три дня дождя - Вдох.mp3", False),
+    ("Elena Temnikova", "Вдох", r"x\Елена Темникова - Вдох (DJ X Remix).mp3", False),
+    ("Elena Temnikova", "Вдох", r"x\Елена Темникова - Выдох.mp3", False),
+])
+def test_names_in_either_alphabet(artist, title, path, ok):
+    assert downloads.matches_path(track(artist=artist, title=title), path, 200) is ok
+
+
+def test_a_title_in_the_other_alphabet_needs_the_length():
+    t = track(artist="MakSim", title="Трудный возраст")
+    assert downloads.matches(t, "MakSim", "Trudnyy Vozrast", 201)
+    assert not downloads.matches(t, "MakSim", "Trudnyy Vozrast", None)
+
+
+@pytest.mark.parametrize("artist, title, hits, names", [
+    ("Vintage", "Знак Водолея", [("Винтаж", "Знак Водолея", 201)], ["Винтаж"]),
+    ("Vintage", "Знак Водолея", [("Винтаж", "Знак Водолея", 260)], []),
+    ("Virus", "Ты меня не ищи", [("Вирус", "Ты меня не ищи", 293)], ["Вирус"]),
+    ("Akula", "Кислотный DJ", [("Оксана Почепа (Акула)", "Кислотный DJ", 200)], ["Акула"]),
+    ("Chi-Li", "Лето", [("Chi-Li (Чи-Ли)", "Leto (Лето)", 200)], ["Чи-Ли"]),
+    ("Gosti iz Budushchego", "Зима в сердце", [("Моя Мишель", "Зима в сердце", 200)], []),
+])
+def test_the_russian_artist_name_is_learned_once(monkeypatch, artist, title, hits, names):
+    import ytmusicapi
+
+    asked = []
+
+    class YT:
+        def search(self, q, filter, limit):
+            asked.append(q)
+            return [{"artists": [{"name": a}], "title": t, "duration_seconds": s} for a, t, s in hits]
+
+    monkeypatch.setattr(ytmusicapi, "YTMusic", YT)
+    t = track(artist=artist, title=title)
+    assert downloads.cyrillic_artists(t) == names
+    assert downloads.cyrillic_artists(t) == names
+    assert len(asked) == (1 if names else 2)
+    assert downloads.cyrillic_artists(T) == []
 
 
 # ---------- the whole path with fake sources ----------
@@ -155,6 +210,35 @@ def test_better_copy_becomes_primary_and_the_old_file_stays(crate, tmp_path, mon
     assert db.one("SELECT bitrate FROM tracks WHERE id=?", (tid,))["bitrate"] == 320
     assert old.exists() and len(db.files_for_track(tid)) == 2
     assert downloads.start([tid]) == 0  # already meets the standard
+
+
+def test_tracks_waiting_for_youtube_do_not_hold_up_soulseek(crate, tmp_path, monkeypatch):
+    cid, _ = crate
+    n = 3 * downloads.WORKERS["YouTube"]
+    ids = [db.upsert_track({"title": f"t{i}", "artist": "a", "duration_ms": 6000}) for i in range(n)]
+    asked, release = [], threading.Event()
+
+    def no_copy(t, upgrade, progress, cancel):
+        asked.append(t["id"])
+        raise downloads.DownloadError("not found")
+        yield
+
+    def stuck(t, upgrade, progress, cancel):
+        release.wait(10)
+        raise downloads.DownloadError("not found")
+        yield
+
+    sources(monkeypatch)
+    monkeypatch.setattr(downloads, "SOURCES", [("Soulseek", no_copy), ("YouTube", stuck)])
+    downloads.start(ids)
+    for _ in range(100):
+        if len(asked) == n:
+            break
+        time.sleep(0.05)
+    release.set()
+    assert sorted(asked) == sorted(ids)
+    for tid in ids:
+        assert finish(tid)["error"] == "Soulseek: not found. YouTube: not found"
 
 
 def test_failure_says_what_each_source_answered(crate, monkeypatch):

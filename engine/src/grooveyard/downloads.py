@@ -13,15 +13,16 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from . import config, db, library, soulseek, youtube
-from .music import artists_of, base_title, fold, parse_version, same_song
+from .music import artists_of, base_title, fold, has_cyrillic, latin, parse_version, same_song, search_words
 from .soulseek import Cancelled, Progress, RemoteFile, SoulseekError, TransferFailed
 from .youtube import YouTubeError
 
 log = logging.getLogger(__name__)
-WORKERS = 3
+WORKERS = {"Soulseek": 8, "YouTube": 3}  # YouTube looks songs up in parallel, but downloads one at a time
 DURATION_SLACK_S = 3
 LOSSLESS = {".flac", ".wav", ".aiff", ".aif"}
 SOULSEEK_EXT = LOSSLESS | {".mp3", ".m4a"}  # what both rekordbox and Serato play
@@ -56,23 +57,35 @@ def _same_version(track: dict, title: str, length: bool | None) -> bool:
     return length is True and {want, got} in ({"original", "radio"}, {"original", "extended"})
 
 
+def _same_name(a: str, b: str) -> bool:
+    """Equal folded names, or one name in Cyrillic and in Latin letters."""
+    return a == b or (has_cyrillic(a) != has_cyrillic(b) and bool(latin(a)) and latin(a) == latin(b))
+
+
 def matches(track: dict, artist: str, title: str, duration_s: float | None) -> bool:
     length = _same_length(track, duration_s)
-    return length is not False and same_song(track["artist"], track["title"], artist, title) and _same_version(track, title, length)
+    if length is False or not _same_version(track, title, length):
+        return False
+    if same_song(track["artist"], track["title"], artist, title):
+        return True
+    a, b = base_title(track["title"]), base_title(title)
+    if not a or not (a == b or (length and _same_name(a, b))):
+        return False
+    return any(_same_name(x, y) for x in artists_of(track["artist"]) for y in artists_of(artist))
 
 
 _LEAD = re.compile(r"^\s*(?:\(?\d{1,3}\)?[\s.)\]-]+|[A-D]\d{1,2}[\s.)-]+)(?=\S)", re.I)
 
 
-def _title_in(name: str, wanted: str) -> str | None:
-    """The part of a file name from the wanted song title on, with its version, e.g.
+def _title_in(name: str, same: Callable[[str], bool]) -> str | None:
+    """The part of a file name from the song title that `same` accepts on, with its version, e.g.
     '01 - Artist - Title (X Remix)' -> 'Title (X Remix)'."""
     name = name.replace("_", " ")
     for sep in (r"\s+-\s+", r"-"):
         parts = re.split(sep, name)
         for i, part in enumerate(parts):
             for p in (part, _LEAD.sub("", part, count=1)):
-                if base_title(p) == wanted:
+                if same(base_title(p)):
                     return " - ".join([p, *parts[i + 1:]])
     return None
 
@@ -82,14 +95,72 @@ def matches_path(track: dict, path: str, duration_s: float | None) -> bool:
     path = path.replace("/", "\\")
     folders, _, name = path.rpartition("\\")
     stem = os.path.splitext(name)[0]
-    title = _title_in(stem, base_title(track["title"]))
+    wanted, length = base_title(track["title"]), _same_length(track, duration_s)
+    if length is False or not wanted:
+        return False
+    title = _title_in(stem, lambda t: t == wanted)
+    if title is None and length:  # the title in the other alphabet counts only with an equal length
+        title = _title_in(stem, lambda t: _same_name(t, wanted))
     if title is None:
         return False
     where = f" {fold(folders.replace('_', ' '))} {fold(stem.replace('_', ' '))} "
-    if not any(f" {a} " in where for a in artists_of(track["artist"])):
-        return False
-    length = _same_length(track, duration_s)
-    return length is not False and _same_version(track, title, length)
+    names = artists_of(track["artist"])
+    if not any(f" {a} " in where for a in names):
+        where_latin = f" {latin(where)} "
+        if not any(has_cyrillic(a + where) and latin(a) and f" {latin(a)} " in where_latin for a in names):
+            return False
+    return _same_version(track, title, length)
+
+
+# ---------- names in Cyrillic ----------
+def _cyrillic_names(artist: str) -> list[str]:
+    """'Оксана Почепа (Акула)' is two names, 'Chi-Li (Чи-Ли)' one."""
+    return [n for part in re.split(r"[()\[\],]", artist) if has_cyrillic(n := part.strip())]
+
+
+def cyrillic_artists(track: dict) -> list[str]:
+    """How the artist is written in Cyrillic, best guess first. Spotify gives Russian artists Latin names,
+    while files and YouTube mostly have the Russian ones. Empty when that is not needed or not known."""
+    artist = track["artist"] or ""
+    if not has_cyrillic(track["title"]) or has_cyrillic(artist) or not artists_of(artist):
+        return []
+    key = f"cyrillic-artist:{fold(artist)}"
+    if (known := db.cache_get(key, 365 * 86400)) is not None:
+        return known
+    try:
+        from ytmusicapi import YTMusic
+
+        hits = YTMusic().search(f"{artist} {track['title']}", filter="songs", limit=10) or []
+    except Exception as e:  # noqa: BLE001  the search still works without it
+        log.info("artist name lookup failed: %s", e)
+        return []
+    names = _names_from(track, hits)
+    if names:
+        db.cache_put(key, names)
+    return names
+
+
+def _names_from(track: dict, hits: list[dict]) -> list[str]:
+    ours = artists_of(track["artist"])
+    sure: list[str] = []
+    for h in hits:
+        for name in (n for a in h.get("artists") or [] for n in _cyrillic_names(a.get("name") or "")):
+            if any(_same_name(fold(name), a) for a in ours):
+                sure.append(name)
+    if sure:
+        return list(dict.fromkeys(sorted(sure, key=lambda n: not _same_name(fold(n), ours[0]))))
+    for h in hits:  # 'Vintage' is 'Винтаж': a near spelling on the same recording
+        names = [n for a in h.get("artists") or [] for n in _cyrillic_names(a.get("name") or "")]
+        title, seconds = h.get("title") or "", h.get("duration_seconds") or _seconds(h.get("duration"))
+        if (base_title(title) == base_title(track["title"]) and _same_length(track, seconds) and _same_version(track, title, True)
+                and any(SequenceMatcher(None, latin(n), latin(a)).ratio() >= 0.6 for n in names for a in ours)):
+            return names
+    return []
+
+
+def _with_names(track: dict, names: list[str]) -> dict:
+    """The track with every spelling of its artist, for matching."""
+    return {**track, "artist": ", ".join([track["artist"] or "", *names])} if names else track
 
 
 # ---------- Soulseek ----------
@@ -107,53 +178,72 @@ def _tier(f: RemoteFile) -> int:
     return 0 if k >= STANDARD_KBPS else 1 if k >= 256 else 2 if k >= MIN_KBPS else 3
 
 
-def rank(track: dict, files: list[RemoteFile], standard_only: bool = False) -> list[RemoteFile]:
-    """The usable files for a track, best first, one per user."""
+def rank(files: list[RemoteFile], fits: Callable[[RemoteFile], bool], standard_only: bool = False) -> list[RemoteFile]:
+    """The usable files among those that fit the track, best first, one per user."""
     fit = [
         f for f in files
         if soulseek.extension(f.path) in SOULSEEK_EXT and 0 < f.size <= MAX_BYTES
-        and _tier(f) <= (0 if standard_only else 2) and matches_path(track, f.path, f.duration_s)
+        and _tier(f) <= (0 if standard_only else 2) and fits(f)
     ]
     fit.sort(key=lambda f: (_tier(f), not f.free_slot, f.duration_s is None, f.queue, -f.speed))
     seen: set[str] = set()
     return [f for f in fit if not (f.username in seen or seen.add(f.username))]
 
 
-def queries(track: dict) -> list[str]:
-    """Searches to try in turn. Every word has to be in the path, so only the certain ones are used."""
+def queries(track: dict, names: list[str] | None = None) -> list[str]:
+    """Searches to try in turn. Every word has to be in the path, so only the certain ones are used.
+    `names` are other spellings of the artist, used in place of the first one."""
     def words(text: str) -> str:
         return " ".join(re.sub(r"[^\w]+|_", " ", text.lower()).split())
 
     title = re.sub(r"\(.*?\)|\[.*?\]", " ", track["title"])
     title = re.sub(r"\s-\s.*$|\b(?:feat|ft|featuring)\b.*$", "", title, flags=re.I)
     who = parse_version(track["title"])[2].partition(":")[2]
-    names = artists_of(track["artist"])
-    artist = re.split(r"\s*(?:,|&|;|\bfeat\b|\bft\b)", track["artist"], maxsplit=1, flags=re.I)[0]
-    base = base_title(track["title"])
-    tries = [f"{words(artist)} {words(title)} {who}", f"{names[0] if names else ''} {base} {who}"]
-    if len(base.split()) >= 3:  # some artist names are blocked by the server
-        tries.append(f"{base} {who}")
-    return list(dict.fromkeys(" ".join(q.split()) for q in tries if base))
+    if has_cyrillic(who):
+        who = ""  # it has lost its й by now
+    artist = re.split(r"\s*(?:,|&|;|\bfeat\b|\bft\b)", track["artist"] or "", maxsplit=1, flags=re.I)[0]
+    plain = search_words(title)
+    if has_cyrillic(title):
+        tries = [f"{search_words((names or [artist])[0])} {plain} {who}", f"{plain} {who}"]
+        if "ё" in title.lower():
+            tries.append(f"{words(title)} {who}")
+    else:
+        first = artists_of(track["artist"])
+        tries = [f"{words(artist)} {words(title)} {who}", f"{search_words(artist) if has_cyrillic(artist) else ''.join(first[:1])} {plain} {who}"]
+        if len(plain.split()) >= 3:  # some artist names are blocked by the server
+            tries.append(f"{plain} {who}")
+    return list(dict.fromkeys(" ".join(q.split()) for q in tries if plain))
 
 
 def from_soulseek(track: dict, upgrade: bool, progress: Progress, cancel: threading.Event) -> Iterator[Path]:
+    names = cyrillic_artists(track)
+    known = _with_names(track, names)
+    checked: dict[tuple[str, float | None], bool] = {}  # results are ranked again while they come in
+
+    def fits(f: RemoteFile) -> bool:
+        key = (f.path, f.duration_s)
+        if key not in checked:
+            checked[key] = matches_path(known, *key)
+        return checked[key]
+
     def enough(files: list[RemoteFile]) -> bool:
-        return sum(f.free_slot and _tier(f) == 0 for f in rank(track, files)) >= 5
+        return sum(f.free_slot and _tier(f) == 0 for f in rank(files, fits)) >= 5
 
     ranked: list[RemoteFile] = []
-    for q in queries(track):
-        ranked = rank(track, soulseek.search(q, enough, progress, cancel), upgrade)
+    for q in queries(track, names):
+        ranked = rank(soulseek.search(q, enough, progress, cancel), fits, upgrade)
         if ranked:
             break
     problem = None
-    for f in ranked[:MAX_TRIES]:
+    left = ranked[:MAX_TRIES]
+    while left:
         try:
-            path = soulseek.download(f, progress, cancel)
+            path, sent = soulseek.download(left, progress, cancel)
         except TransferFailed as e:
             problem = e
-            log.info("Soulseek transfer failed: %s", e)
-            continue
+            break
         yield path
+        left = left[left.index(sent) + 1:]  # reached only when the file turned out to be wrong
     if problem:
         raise DownloadError(f"{len(ranked)} found, but none could be downloaded ({problem})")
     if not ranked:
@@ -174,11 +264,12 @@ def _youtube_ids(track: dict) -> list[str]:
     from ytmusicapi import YTMusic
 
     yt = YTMusic()
+    known = _with_names(track, cyrillic_artists(track))
     ids: list[str] = []
     if track["youtube_id"]:
         try:
             d = yt.get_song(track["youtube_id"]).get("videoDetails") or {}
-            if _video_matches(track, d.get("title") or "", (d.get("author") or "").removesuffix(" - Topic"), int(d.get("lengthSeconds") or 0) or None):
+            if _video_matches(known, d.get("title") or "", (d.get("author") or "").removesuffix(" - Topic"), int(d.get("lengthSeconds") or 0) or None):
                 ids.append(track["youtube_id"])
         except Exception as e:  # noqa: BLE001
             log.info("YouTube video details failed: %s", e)
@@ -188,7 +279,7 @@ def _youtube_ids(track: dict) -> list[str]:
         for h in yt.search(f"{track['artist']} {track['title']}", filter=kind, limit=10) or []:
             seconds = h.get("duration_seconds") or _seconds(h.get("duration"))
             artist = ", ".join(a.get("name") or "" for a in h.get("artists") or [])
-            if h.get("videoId") and _video_matches(track, h.get("title") or "", artist, seconds):
+            if h.get("videoId") and _video_matches(known, h.get("title") or "", artist, seconds):
                 ids.append(h["videoId"])
     return list(dict.fromkeys(ids))[:3]
 
@@ -310,45 +401,40 @@ def _save_file(track: dict, path: Path) -> int:
 
 
 # ---------- queue ----------
-_pool = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="download")
+# One pool per source, so tracks waiting for YouTube never hold up Soulseek.
+_pools = {name: ThreadPoolExecutor(max_workers=n, thread_name_prefix=f"download-{name}") for name, n in WORKERS.items()}
 _lock = threading.Lock()
 _live: dict[int, dict] = {}  # downloads queued or running in this process, by track
 
 
-def _fetch(track: dict, upgrade: bool, progress: Progress, cancel: threading.Event) -> tuple[str, int]:
-    """Try each source in turn. Returns (source, bitrate)."""
-    problems = []
-    for name, source in SOURCES:
-        if name == "Soulseek" and not soulseek.configured():
-            problems.append("Soulseek: no login in Settings")
-            continue
-        rejected = None
-        try:
-            for path in source(track, upgrade, progress, cancel):
-                try:
-                    tags = _check(track, path)
-                    if name == "YouTube" and (tags["bitrate"] or 0) < youtube.MIN_KBPS:
-                        raise DownloadError("no 256 kbps version offered")
-                    if upgrade and name == "Soulseek" and db.quality_status(str(path), tags["bitrate"]) == "low":
-                        raise DownloadError("the file is below 320 kbps")
-                    progress(1.0, "saving")
-                    return name, _save_file(track, path)
-                except DownloadError as e:
-                    rejected = e
-                finally:
-                    path.unlink(missing_ok=True)
-            if rejected:
-                raise rejected
-        except Cancelled:
-            raise
-        except (DownloadError, SoulseekError) as e:
-            problems.append(f"{name}: {e}")
-        except SaveError:
-            raise
-        except Exception as e:  # noqa: BLE001  one source must not stop the other
-            log.exception("%s failed", name)
-            problems.append(f"{name}: {type(e).__name__}: {e}")
-    raise DownloadError(". ".join(problems))
+def _fetch(name: str, source: Callable[..., Iterator[Path]], track: dict, upgrade: bool, progress: Progress, cancel: threading.Event) -> None:
+    """Fetch and file a track from one source, or raise DownloadError with the reason."""
+    if name == "Soulseek" and not soulseek.configured():
+        raise DownloadError("no login in Settings")
+    rejected = None
+    try:
+        for path in source(track, upgrade, progress, cancel):
+            try:
+                tags = _check(track, path)
+                if name == "YouTube" and (tags["bitrate"] or 0) < youtube.MIN_KBPS:
+                    raise DownloadError("no 256 kbps version offered")
+                if upgrade and name == "Soulseek" and db.quality_status(str(path), tags["bitrate"]) == "low":
+                    raise DownloadError("the file is below 320 kbps")
+                progress(1.0, "saving")
+                _save_file(track, path)
+                return
+            except DownloadError as e:
+                rejected = e
+            finally:
+                path.unlink(missing_ok=True)
+    except (Cancelled, SaveError, DownloadError):
+        raise
+    except SoulseekError as e:
+        raise DownloadError(str(e)) from e
+    except Exception as e:  # noqa: BLE001  one source must not stop the other
+        log.exception("%s failed", name)
+        raise DownloadError(f"{type(e).__name__}: {e}") from e
+    raise rejected or DownloadError("no better copy found")
 
 
 def _save(tid: int, status: str, **fields) -> None:
@@ -360,10 +446,18 @@ def _save(tid: int, status: str, **fields) -> None:
     )
 
 
-def _run(tid: int, item: dict) -> None:
+def _submit(tid: int, item: dict, step: int) -> None:
+    name = SOURCES[step][0]
+    _pools[name].submit(_run, tid, item, step)
+
+
+def _run(tid: int, item: dict, step: int) -> None:
+    """Try one source; when it has no file, queue the track for the next one."""
     def progress(fraction: float, message: str) -> None:
         item["progress"], item["message"] = round(min(max(fraction, 0.0), 1.0), 3), message
 
+    name, source = SOURCES[step]
+    moved_on = False
     try:
         if item["cancel"].is_set():
             raise Cancelled
@@ -372,8 +466,16 @@ def _run(tid: int, item: dict) -> None:
         if not track or (track["file_path"] and not item["upgrade"]):
             db.connect().execute("DELETE FROM downloads WHERE track_id=?", (tid,))
             return
-        source, _ = _fetch(track, item["upgrade"], progress, item["cancel"])
-        _save(tid, "done", source=source)
+        try:
+            _fetch(name, source, track, item["upgrade"], progress, item["cancel"])
+            _save(tid, "done", source=name)
+        except DownloadError as e:
+            item["problems"].append(f"{name}: {e}")
+            if step + 1 == len(SOURCES):
+                raise DownloadError(". ".join(item["problems"])) from e
+            progress(0.0, f"waiting for {SOURCES[step + 1][0]}")
+            _submit(tid, item, step + 1)
+            moved_on = True
     except Cancelled:
         db.connect().execute("DELETE FROM downloads WHERE track_id=?", (tid,))
     except Exception as e:  # noqa: BLE001
@@ -381,8 +483,9 @@ def _run(tid: int, item: dict) -> None:
             log.exception("download of track %s failed", tid)
         _save(tid, "failed", error=str(e) or type(e).__name__)
     finally:
-        with _lock:
-            _live.pop(tid, None)
+        if not moved_on:
+            with _lock:
+                _live.pop(tid, None)
 
 
 def start(track_ids: list[int]) -> int:
@@ -401,8 +504,9 @@ def start(track_ids: list[int]) -> int:
         with _lock:
             if tid in _live:
                 continue
-            item = _live[tid] = {"status": "queued", "progress": 0.0, "message": "queued", "upgrade": upgrade, "cancel": threading.Event()}
-        _pool.submit(_run, tid, item)
+            item = _live[tid] = {"status": "queued", "progress": 0.0, "message": "queued", "upgrade": upgrade,
+                                "problems": [], "cancel": threading.Event()}
+        _submit(tid, item, 0)
         n += 1
     return n
 

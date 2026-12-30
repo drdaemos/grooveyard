@@ -108,6 +108,37 @@ def fold(text: str | None) -> str:
     return _NON_WORD.sub(" ", text).replace("_", " ").strip()
 
 
+_CYRILLIC = re.compile(r"[\u0400-\u04ff]")
+_TO_LATIN = str.maketrans({
+    "а": "a", "б": "b", "в": "v", "г": "g", "ґ": "g", "д": "d", "е": "e", "є": "e", "ж": "zh", "з": "z", "и": "i",
+    "і": "i", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ў": "u", "ф": "f", "х": "h", "ц": "c", "ч": "ch", "ш": "sh", "щ": "sh", "ъ": "", "ы": "i", "ь": "", "э": "e",
+    "ю": "iu", "я": "ia",
+})
+_ONE_SPELLING = [(re.compile(a), b) for a, b in (
+    (r"shch|sch", "sh"), (r"kh", "h"), (r"ts|tz", "c"), (r"x", "ks"), (r"w", "v"), (r"[yj]", "i"), (r"(\w)\1+", r"\1"),
+)]
+
+
+def has_cyrillic(text: str | None) -> bool:
+    return bool(_CYRILLIC.search(text or ""))
+
+
+def latin(text: str | None) -> str:
+    """Folded text in Latin letters, with the usual ways to write Cyrillic names made equal."""
+    text = fold(text).translate(_TO_LATIN)
+    for pattern, one in _ONE_SPELLING:
+        text = pattern.sub(one, text)
+    return text
+
+
+def search_words(text: str | None) -> str:
+    """Lowercase words without Latin accents. Unlike fold, й stays й, because й and и are different letters in a search."""
+    text = unicodedata.normalize("NFC", (text or "").lower()).replace("ё", "е")
+    text = "".join(c if has_cyrillic(c) else fold(c) or " " for c in text)
+    return " ".join(text.split())
+
+
 def base_title(title: str | None) -> str:
     """Song title without version, remix or featuring info."""
     t = (title or "").lower()
