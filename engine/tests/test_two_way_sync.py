@@ -342,3 +342,13 @@ def test_sync_all_reports_problems(serato, playlist):
     crates.add_track(cid, _own("c.mp3"))
     res = crates.sync_all()
     assert res["crates"] == 1 and "Serato is open" in res["problems"][0]
+
+
+def test_each_link_is_asked_about_once(serato, playlist):
+    links = [{"kind": "spotify", "ref": REF}, {"kind": "serato", "ref": "Peak", "name": "Peak"}, {"kind": "rekordbox", "ref": "1", "name": "r"}]
+    one, two = crates.create("One", links), crates.create("Two", links[:1])
+    assert [(l["crate"], l["kind"]) for l in crates.undecided_links()] == [("One", "spotify"), ("One", "serato"), ("Two", "spotify")]
+    crates.decide_links([l["id"] for l in crates.undecided_links(one)], True)
+    crates.decide_links([l["id"] for l in crates.undecided_links(two)], False)
+    assert crates.undecided_links() == []
+    assert [l["two_way"] for l in crates.links(one)] == [1, 1, 0] and crates.links(two)[0]["two_way"] == 0

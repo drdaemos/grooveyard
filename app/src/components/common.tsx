@@ -56,13 +56,18 @@ export function ErrorText({ children }: { children: ReactNode }) {
   return <div className="selectable text-xs whitespace-pre-wrap text-destructive">{children}</div>;
 }
 
-type Ask = { title: string; body: ReactNode; action: string; safe?: boolean };
+type Ask = { title: string; body: ReactNode; action: string; safe?: boolean; other?: string };
+
+/** True for the action, false for cancel, "other" for the third button. */
+type Answer = boolean | "other";
+
+export type Confirm = (a: Ask) => Promise<Answer>;
 
 /** An in-app replacement for window.confirm: `if (await confirm({...})) ...`. */
 export function useConfirm() {
-  const [ask, setAsk] = useState<(Ask & { resolve: (ok: boolean) => void }) | null>(null);
-  const confirm = useCallback((a: Ask) => new Promise<boolean>((resolve) => setAsk({ ...a, resolve })), []);
-  const close = (ok: boolean) => {
+  const [ask, setAsk] = useState<(Ask & { resolve: (ok: Answer) => void }) | null>(null);
+  const confirm = useCallback((a: Ask) => new Promise<Answer>((resolve) => setAsk({ ...a, resolve })), []);
+  const close = (ok: Answer) => {
     ask?.resolve(ok);
     setAsk(null);
   };
@@ -75,6 +80,11 @@ export function useConfirm() {
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel onClick={() => close(false)}>Cancel</AlertDialogCancel>
+          {ask?.other && (
+            <AlertDialogAction variant="outline" onClick={() => close("other")}>
+              {ask.other}
+            </AlertDialogAction>
+          )}
           <AlertDialogAction variant={ask?.safe ? "default" : "destructive"} onClick={() => close(true)}>
             {ask?.action}
           </AlertDialogAction>

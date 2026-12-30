@@ -86,9 +86,26 @@ def set_two_way(crate_id: int, link_id: int, on: bool) -> None:
     conn = db.connect()
     sync_state.ensure_schema(conn)
     with db.tx(conn):
-        conn.execute("UPDATE crate_links SET two_way=? WHERE id=?", (int(on), link_id))
+        conn.execute("UPDATE crate_links SET two_way=?, read_only=? WHERE id=?", (int(on), int(not on), link_id))
         if not on:  # a read-only playlist feeds the crate with all it holds
             conn.execute("DELETE FROM crate_link_pushed WHERE link_id=?", (link_id,))
+
+
+def undecided_links(crate_id: int | None = None) -> list[dict]:
+    """Links that could sync both ways and that the owner has not decided on, in one crate or all."""
+    return db.rows(
+        "SELECT l.id, l.crate_id, l.kind, l.name, c.name AS crate FROM crate_links l JOIN crates c ON c.id=l.crate_id"
+        f" WHERE l.two_way=0 AND l.read_only=0 AND l.kind IN ({','.join('?' * len(TWO_WAY_KINDS))}) AND (? IS NULL OR c.id=?)"
+        " ORDER BY c.name COLLATE NOCASE, l.id",
+        (*TWO_WAY_KINDS, crate_id, crate_id),
+    )
+
+
+def decide_links(link_ids: list[int], on: bool) -> None:
+    for lid in link_ids:
+        row = db.one("SELECT crate_id FROM crate_links WHERE id=?", (lid,))
+        if row:
+            set_two_way(row["crate_id"], lid, on)
 
 
 def remove_link(crate_id: int, link_id: int) -> None:

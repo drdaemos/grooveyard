@@ -253,6 +253,18 @@ def delete_crate(cid: int):
     return {"ok": True}
 
 
+@app.get("/links/undecided")
+def undecided_links(crate_id: int | None = None):
+    return crates.undecided_links(crate_id)
+
+
+@app.post("/links/decide")
+def decide_links(body: dict = Body(...)):
+    """Body: ids, two_way. The next sync writes to the links that sync both ways."""
+    crates.decide_links([int(i) for i in body["ids"]], bool(body["two_way"]))
+    return {"ok": True}
+
+
 @app.post("/sync")
 def sync_all():
     return jobs.start("sync-all", crates.sync_all, key="sync-all")

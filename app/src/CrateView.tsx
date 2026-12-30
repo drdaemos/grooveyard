@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Add01Icon, ArrowDown01Icon, ArrowLeftRightIcon, ArrowRight01Icon, Cancel01Icon, Download01Icon, RefreshIcon, Search01Icon, SparklesIcon, StopIcon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { api, isDownloading, SOURCE_LABEL, spotifyLink, waitForJob, type Crate, type Job, type Link, type Rec, type SourceKind, type Track, type Written } from "./api";
+import { askTwoWay } from "./askTwoWay";
 import { SourcePicker, type Picked } from "./SourcePicker";
 import { TrackRow } from "./TrackList";
 import { CRATE_CHANGED } from "./Sidebar";
@@ -200,7 +201,7 @@ function Explore({
 }
 
 /** Download a track, look for a better copy of a low-quality one, or stop a running download. */
-function DownloadButton({ t, onChanged }: { t: Track; onChanged: () => Promise<void> }) {
+function DownloadButton({ t, onChanged }: { t: Track; onChanged: () => Promise<unknown> }) {
   const running = isDownloading(t);
   const better = t.owned && t.quality === "low";
   const call = async () => {
@@ -283,6 +284,7 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
     setCrate(d.crate);
     setLinks(d.links);
     setTracks(d.tracks);
+    return d.links;
   }, [crateId]);
 
   useEffect(() => {
@@ -337,7 +339,14 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
     } catch (e) {
       setError(String(e));
     }
-    await Promise.all([loadCrate(), outside.load(), library.load()]);
+    const [fresh] = await Promise.all([loadCrate(), outside.load(), library.load()]);
+    const problems = j.kind === "crate-sync" ? fresh.filter((l) => l.error) : [];
+    if (problems.length)
+      toast.warning("Some playlists need attention", {
+        description: problems.map((l) => `${SOURCE_LABEL[l.kind]} “${l.name}”: ${l.error}`).join("\n"),
+        descriptionClassName: "whitespace-pre-line",
+        duration: 20000,
+      });
     onChanged();
   };
 
@@ -403,6 +412,14 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
       const r = await api<{ job: Job }>(`/crates/${crateId}/links`, { method: "POST", json: p });
       await loadCrate();
       await track(r.job);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const sync = async () => {
+    try {
+      if (await askTwoWay(confirm, crateId)) await start(`/crates/${crateId}/sync`);
     } catch (e) {
       setError(String(e));
     }
@@ -515,13 +532,13 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
                     <TipButton
                       tip={l.two_way ? "Syncs both ways. Click to only read from it" : "Only read from. Click to sync both ways"}
                       variant="ghost"
-                      size="icon-xs"
-                      className={cn("rounded-full", l.two_way ? "text-success hover:text-success" : "text-muted-foreground")}
+                      size="xs"
+                      className={cn("rounded-full px-1.5 font-normal", l.two_way ? "text-success hover:text-success" : "text-muted-foreground")}
                       onClick={() => setTwoWay(l)}
                       disabled={busy}
-                      aria-label={l.two_way ? "Syncs both ways" : "Only read from"}
                     >
                       <Icon icon={l.two_way ? ArrowLeftRightIcon : ArrowDown01Icon} />
+                      {l.two_way ? "both ways" : "read only"}
                     </TipButton>
                   )}
                   <Button variant="ghost" size="icon-xs" className="rounded-full" onClick={() => unlink(l)} aria-label="Unlink">
@@ -546,8 +563,8 @@ export function CrateView({ crateId, loggedIn, onChanged }: { crateId: number; l
         </div>
         <div className="flex shrink-0 gap-2">
           {links.length > 0 && (
-            <Tip tip="Read every linked playlist, and update those that sync both ways">
-              <Button variant="outline" size="lg" onClick={() => start(`/crates/${crateId}/sync`)} disabled={busy}>
+            <Tip tip="Bring this crate and its linked playlists to the same tracks. Close Serato first">
+              <Button variant="outline" size="lg" onClick={sync} disabled={busy}>
                 <Icon icon={RefreshIcon} /> Sync
               </Button>
             </Tip>
