@@ -39,7 +39,8 @@ stands for the one in the Music folder).
 "Download missing" in a crate fetches the tracks that have no file: from Soulseek first, then
 YouTube. Soulseek needs its own username and password in Settings; the app shares no files there.
 YouTube needs a sign-in with a Premium account, for 256 kbps; lower YouTube quality is not saved.
-yt-dlp warns that YouTube may suspend accounts used this way, so the app fetches one at a time.
+yt-dlp warns that YouTube may suspend accounts used this way, so the app fetches one at a time there;
+Soulseek fetches up to eight tracks at once.
 Files go to `Grooveyard` in the first music folder unless Settings says otherwise. Files
 below 320 kbps are marked, so a better copy can be fetched later; the old file stays on disk.
 

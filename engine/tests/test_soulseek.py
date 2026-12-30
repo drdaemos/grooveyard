@@ -154,6 +154,64 @@ def test_a_missing_track_arrives_from_another_user(network, tmp_path):
     assert list(config.cache_dir("downloads").iterdir()) == []
 
 
+class _Users:
+    """Stands in for the client: 'quick' sends after a moment, 'refuses' fails, everyone else never starts."""
+
+    def __init__(self, folder):
+        self.session, self.transfers, self.folder = object(), self, folder
+        self.asked, self.dropped = [], []
+
+    async def download(self, user, path):
+        from types import SimpleNamespace as N
+
+        from aioslsk.transfer.state import TransferState
+
+        S = TransferState.State
+        t = N(user=user, local_path=None, bytes_transfered=0, filesize=None, fail_reason="Banned", state=N(VALUE=S.QUEUED))
+        self.asked.append(user)
+        if user == "refuses":
+            t.state.VALUE = S.FAILED
+        if user == "quick":
+            f = self.folder / "quick.mp3"
+            f.write_bytes(b"x")
+            t.local_path, t.bytes_transfered, t.state.VALUE = str(f), 1, S.COMPLETE
+        return t
+
+    async def remove(self, t):
+        self.dropped.append(t.user)
+
+
+def _ask(monkeypatch, tmp_path, *users):
+    client = _Users(tmp_path)
+
+    class Using:
+        async def __aenter__(self):
+            return client
+
+        async def __aexit__(self, *_):
+            pass
+
+    monkeypatch.setattr(soulseek, "_Using", Using)
+    monkeypatch.setattr(soulseek, "NEXT_S", 0.1)
+    monkeypatch.setattr(soulseek, "START_WAIT_S", 1)
+    files = [soulseek.RemoteFile(u, "a.mp3", 1, 320, 6, True, 0, 1) for u in users]
+    return client, lambda: asyncio.run(soulseek._download(files, lambda f, m: None, threading.Event()))
+
+
+def test_the_next_user_is_asked_while_the_first_does_not_start(monkeypatch, tmp_path):
+    client, go = _ask(monkeypatch, tmp_path, "silent", "refuses", "quick", "never asked")
+    path, sent = go()
+    assert sent.username == "quick" and path.exists()
+    assert client.asked == ["silent", "refuses", "quick"] and sorted(client.dropped) == ["quick", "refuses", "silent"]
+
+
+def test_no_more_than_three_users_at_a_time(monkeypatch, tmp_path):
+    client, go = _ask(monkeypatch, tmp_path, "a", "b", "c", "d")
+    with pytest.raises(soulseek.TransferFailed, match="did not start"):
+        go()
+    assert client.asked == ["a", "b", "c", "d"] and client.dropped[0] == "a"
+
+
 def test_a_refused_password_is_explained_and_not_repeated(network, monkeypatch):
     monkeypatch.setenv("SOULSEEK_PASSWORD", "wrong")
     assert "refused the password" in soulseek.verify_login()["error"]

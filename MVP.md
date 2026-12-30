@@ -64,7 +64,8 @@ that fit it, and the owner previews, explores and keeps them.
 - Discovery uses PAM k-medoids seeds that move through the crate run by run, per-source candidate quotas, YouTube audio excerpt /
   cosine.club fallbacks for unpreviewed tracks, and lazy Spotify URI resolution on keep/push.
 - Downloads run inside the engine: `aioslsk` for Soulseek (GPL-3.0, which matters if the app is ever
-  distributed) and yt-dlp for YouTube.
+  distributed) and yt-dlp for YouTube. Each source has its own queue. YouTube Music supplies the
+  Cyrillic spelling of artists that Spotify writes in Latin letters.
 - Serato 4 and 5 keep crates in SQLite. The app writes the `.crate` files instead, which Serato
   compares by hash on start and rewrites on exit, so Serato has to be closed. Each write is backed up.
 - Two-way sync compares both sides with the last synced state. Written tracks that never show up on
